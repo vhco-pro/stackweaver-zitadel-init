@@ -39,6 +39,17 @@ func main() {
 		projectRoot = "/config"
 	}
 
+	// Compose starts this run as root; it continues as the owner of the directory its env file
+	// lives in, before it opens any file, so what it writes there belongs to that owner.
+	if !k8s.IsRunning() {
+		uid, err := dropToEnvDirOwner(output.ComposeEnvPath(projectRoot, os.Getenv), processIdentity)
+		if err != nil {
+			fmt.Printf("❌ %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("ℹ️  Writing .env as user %d\n", uid)
+	}
+
 	fmt.Println("==========================================")
 	fmt.Println("Zitadel Initialization (v2 gRPC)")
 	fmt.Println("==========================================")
