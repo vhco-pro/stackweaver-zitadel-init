@@ -37,7 +37,7 @@ func (fakeMgmt) ListActions(context.Context, *management.ListActionsRequest, ...
 
 func (f *fakeActions) SetExecution(context.Context, *actionV2.SetExecutionRequest, ...grpc.CallOption) (*actionV2.SetExecutionResponse, error) {
 	f.executions++
-	return &actionV2.SetExecutionResponse{}, nil
+	return &actionV2.SetExecutionResponse{}, f.executionErr
 }
 
 func actionsClient(f *fakeActions) *Client {
@@ -58,12 +58,12 @@ func TestConfigureActions_PendingCreatesTargetsAwayFromTheAPI(t *testing.T) {
 	t.Setenv("AZURE_AD_CLIENT_ID", "azure-app")
 	f := &fakeActions{}
 
-	idpKey, tokenKey, err := actionsClient(f).ConfigureActions(ActionsOptions{BaseURL: apiBase, PendingBase: pendingBase})
+	keys, err := actionsClient(f).ConfigureActions(ActionsOptions{BaseURL: apiBase, PendingBase: pendingBase})
 	if err != nil {
 		t.Fatalf("ConfigureActions: %v", err)
 	}
-	if f.created != 2 || idpKey == "" || tokenKey == "" {
-		t.Fatalf("created %d targets, keys %q %q; want both targets and both signing keys", f.created, idpKey, tokenKey)
+	if f.created != 2 || keys.IDPSync == "" || keys.ComplementToken == "" {
+		t.Fatalf("created %d targets, keys %q %q; want both targets and both signing keys", f.created, keys.IDPSync, keys.ComplementToken)
 	}
 	for _, e := range endpoints(f) {
 		if !strings.HasPrefix(e, pendingBase+"/") {
@@ -79,7 +79,7 @@ func TestConfigureActions_PendingLeavesExistingTargetsAlone(t *testing.T) {
 		{Id: "t1", Name: "stackweaver-idp-sync", Endpoint: apiBase + "/api/v2/zitadel/actions/idp-sync"},
 		{Id: "t2", Name: "stackweaver-complement-token", Endpoint: apiBase + "/api/v2/zitadel/actions/complement-token"},
 	}}
-	if _, _, err := actionsClient(f).ConfigureActions(ActionsOptions{BaseURL: apiBase, PendingBase: pendingBase}); err != nil {
+	if _, err := actionsClient(f).ConfigureActions(ActionsOptions{BaseURL: apiBase, PendingBase: pendingBase}); err != nil {
 		t.Fatalf("ConfigureActions: %v", err)
 	}
 	if len(f.updates) != 0 || f.created != 0 {
@@ -93,16 +93,16 @@ func TestConfigureActions_APIURLsRunMovesTargetsOnceAndIsIdempotent(t *testing.T
 	t.Setenv("OIDC_IDP_CLIENT_ID", "okta-app")
 	f := &fakeActions{}
 	c := actionsClient(f)
-	if _, _, err := c.ConfigureActions(ActionsOptions{BaseURL: apiBase, PendingBase: pendingBase}); err != nil {
+	if _, err := c.ConfigureActions(ActionsOptions{BaseURL: apiBase, PendingBase: pendingBase}); err != nil {
 		t.Fatalf("first run: %v", err)
 	}
 
-	idpKey, tokenKey, err := c.ConfigureActions(ActionsOptions{BaseURL: apiBase, RequireExisting: true})
+	keys, err := c.ConfigureActions(ActionsOptions{BaseURL: apiBase, RequireExisting: true})
 	if err != nil {
 		t.Fatalf("api-urls run: %v", err)
 	}
-	if idpKey != "" || tokenKey != "" || f.created != 2 {
-		t.Fatalf("the api-urls run created targets or rotated keys (created %d, keys %q %q)", f.created, idpKey, tokenKey)
+	if keys.IDPSync != "" || keys.ComplementToken != "" || f.created != 2 {
+		t.Fatalf("the api-urls run created targets or rotated keys (created %d, keys %q %q)", f.created, keys.IDPSync, keys.ComplementToken)
 	}
 	want := []string{apiBase + "/api/v2/zitadel/actions/idp-sync", apiBase + "/api/v2/zitadel/actions/complement-token"}
 	if got := endpoints(f); !slices.Equal(got, want) {
@@ -115,7 +115,7 @@ func TestConfigureActions_APIURLsRunMovesTargetsOnceAndIsIdempotent(t *testing.T
 	}
 
 	moved := len(f.updates)
-	if _, _, err := c.ConfigureActions(ActionsOptions{BaseURL: apiBase, RequireExisting: true}); err != nil {
+	if _, err := c.ConfigureActions(ActionsOptions{BaseURL: apiBase, RequireExisting: true}); err != nil {
 		t.Fatalf("second api-urls run: %v", err)
 	}
 	if len(f.updates) != moved || f.created != 2 {
@@ -127,7 +127,7 @@ func TestConfigureActions_APIURLsRunMovesTargetsOnceAndIsIdempotent(t *testing.T
 func TestConfigureActions_APIURLsRunRefusesAMissingTarget(t *testing.T) {
 	t.Setenv("AZURE_AD_CLIENT_ID", "azure-app")
 	f := &fakeActions{}
-	_, _, err := actionsClient(f).ConfigureActions(ActionsOptions{BaseURL: apiBase, RequireExisting: true})
+	_, err := actionsClient(f).ConfigureActions(ActionsOptions{BaseURL: apiBase, RequireExisting: true})
 	if err == nil || !strings.Contains(err.Error(), "stackweaver-idp-sync") {
 		t.Fatalf("want an error naming the missing target, got %v", err)
 	}
@@ -141,7 +141,7 @@ func TestConfigureActions_NoIdPConfiguresNothing(t *testing.T) {
 	t.Setenv("AZURE_AD_CLIENT_ID", "")
 	t.Setenv("OIDC_IDP_CLIENT_ID", "")
 	f := &fakeActions{}
-	if _, _, err := actionsClient(f).ConfigureActions(ActionsOptions{BaseURL: apiBase, RequireExisting: true}); err != nil {
+	if _, err := actionsClient(f).ConfigureActions(ActionsOptions{BaseURL: apiBase, RequireExisting: true}); err != nil {
 		t.Fatalf("ConfigureActions: %v", err)
 	}
 	if f.created != 0 || f.executions != 0 {

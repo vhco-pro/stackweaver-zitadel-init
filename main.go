@@ -12,12 +12,18 @@ import (
 	"time"
 
 	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/config"
+	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/export"
 	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/k8s"
 	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/output"
 	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/zitadel"
 )
 
 func main() {
+	// The Compose step that hands out the secret files (export_cmd.go). It must stay root, so it
+	// comes before the change of user below.
+	if handled, code := exportSecrets(os.Args, os.Getenv, export.Run, os.Stdout, os.Stderr); handled {
+		os.Exit(code)
+	}
 	// The Helm reconcile Job (#829 D9) applies only the identity-mail settings and exits.
 	if reconcileOnly(os.Getenv) {
 		runReconcileOnly()
@@ -230,8 +236,18 @@ func main() {
 		apiClientID, apiClientSecret   string
 		bff                            output.BFFClient
 		loginUserID, loginServiceToken string
-		idpSyncKey, complementTokenKey string
+		webhookKeys                    zitadel.WebhookKeys
 	)
+	ensureKubernetesClient := func() error {
+		if kc != nil {
+			return nil
+		}
+		var err error
+		if kc, err = k8s.NewClient(); err != nil {
+			return fmt.Errorf("creating the Kubernetes client: %w", err)
+		}
+		return nil
+	}
 	steps := []provisionStep{
 		{"API app", func() ([][2]string, error) {
 			var err error
@@ -243,11 +259,8 @@ func main() {
 		{"BFF app", func() ([][2]string, error) {
 			var bffHasSecret bool
 			if k8s.IsRunning() {
-				if kc == nil {
-					var k8sErr error
-					if kc, k8sErr = k8s.NewClient(); k8sErr != nil {
-						return nil, fmt.Errorf("creating the Kubernetes client: %w", k8sErr)
-					}
+				if err := ensureKubernetesClient(); err != nil {
+					return nil, err
 				}
 				has, err := output.HasStoredKubernetesBFFSecret(kc)
 				if err != nil {
@@ -321,9 +334,24 @@ func main() {
 		// Zitadel Actions V2 for SSO group claim passthrough: external webhooks instead of embedded
 		// JavaScript (V1 doesn't work with Login V2), only when an external IdP is set up.
 		{"Zitadel Actions", func() ([][2]string, error) {
+			// A target whose signing key is no longer stored gets it back here; without the key the
+			// API refuses every call of that webhook.
 			var err error
-			idpSyncKey, complementTokenKey, err = client.ConfigureActions(actionsOptions)
-			return [][2]string{{"ZITADEL_WEBHOOK_IDP_SYNC_KEY", idpSyncKey}, {"ZITADEL_WEBHOOK_COMPLEMENT_TOKEN_KEY", complementTokenKey}}, err
+			if k8s.IsRunning() {
+				if err = ensureKubernetesClient(); err != nil {
+					return nil, err
+				}
+				actionsOptions.APIAdvice = "This run restarts the API once the key is stored"
+				actionsOptions.IDPSyncKeyMissing, actionsOptions.ComplementTokenKeyMissing, err = output.MissingKubernetesWebhookKeys(kc)
+			} else {
+				actionsOptions.APIAdvice = output.ComposeRecreateAPIMessage()
+				actionsOptions.IDPSyncKeyMissing, actionsOptions.ComplementTokenKeyMissing, err = output.MissingComposeWebhookKeys(envPath)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("looking for the stored webhook signing keys: %w", err)
+			}
+			webhookKeys, err = client.ConfigureActions(actionsOptions)
+			return [][2]string{{"ZITADEL_WEBHOOK_IDP_SYNC_KEY", webhookKeys.IDPSync}, {"ZITADEL_WEBHOOK_COMPLEMENT_TOKEN_KEY", webhookKeys.ComplementToken}}, err
 		}},
 	}
 	// Identity mail (#829): in Compose this container is separate from Zitadel, so a failure here
@@ -354,7 +382,7 @@ func main() {
 				os.Exit(1)
 			}
 		}
-		if err := output.WriteKubernetesSecret(kc, apiClientID, apiClientSecret, loginServiceToken, idpSyncKey, complementTokenKey, bff); err != nil {
+		if err := output.WriteKubernetesSecret(kc, apiClientID, apiClientSecret, loginServiceToken, webhookKeys.IDPSync, webhookKeys.ComplementToken, bff); err != nil {
 			fmt.Printf("❌ Failed to patch Kubernetes secret: %v\n", err)
 			os.Exit(1)
 		}
@@ -389,9 +417,12 @@ func main() {
 
 		fmt.Println()
 		fmt.Println("--- Restarting Zitadel consumers ---")
-		k8s.RestartConsumers(kc)
+		if err := restartResult(webhookKeys.Recovered, k8s.RestartConsumers(kc)); err != nil {
+			fmt.Printf("❌ %v\n", err)
+			os.Exit(1)
+		}
 	} else {
-		if err := output.WriteComposeEnv(envPath, projectRoot, apiClientID, apiClientSecret, loginServiceToken, loginUserID, idpSyncKey, complementTokenKey, bff); err != nil {
+		if err := output.WriteComposeEnv(envPath, projectRoot, apiClientID, apiClientSecret, loginServiceToken, loginUserID, webhookKeys.IDPSync, webhookKeys.ComplementToken, bff); err != nil {
 			fmt.Printf("❌ Failed to write config files: %v\n", err)
 			os.Exit(1)
 		}

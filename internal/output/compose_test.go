@@ -74,6 +74,10 @@ func TestComposeMessages(t *testing.T) {
 	if !strings.Contains(closing, "docker compose up -d") {
 		t.Errorf("the closing message must name the command that applies the values: %q", closing)
 	}
+
+	if recreate := ComposeRecreateAPIMessage(); !strings.Contains(recreate, "docker compose up -d --force-recreate api") {
+		t.Errorf("the message about a recovered key must name the command that recreates the API: %q", recreate)
+	}
 }
 
 func readEnvFile(t *testing.T, root string) map[string]string {
@@ -228,5 +232,60 @@ func TestHostedSecret(t *testing.T) {
 	other, err := hostedSecret("")
 	if err != nil || other == first {
 		t.Errorf("two fresh installs share the hosted secret %q", other)
+	}
+}
+
+// Only a key that is missing is renewed, and "missing" has to mean the same here as for the API,
+// which takes the last value that is not empty.
+func TestMissingComposeWebhookKeys(t *testing.T) {
+	const idp, token = composeIDPSyncKey, composeComplementTokenKey
+	for _, tt := range []struct {
+		name, env                string
+		idpMissing, tokenMissing bool
+	}{
+		{"both stored", idp + "=a\n" + token + "=b\n", false, false},
+		{"one empty", idp + "=\n" + token + "=b\n", true, false},
+		{"one empty in quotes", idp + "=a\n" + token + "=\"\"\n", false, true},
+		{"one commented out", "#" + idp + "=a\n" + token + "=b\n", true, false},
+		{"stored with export", "export " + idp + "=a\n" + token + "=b\n", false, false},
+		{"an empty line before the value", idp + "=\n" + idp + "=a\n" + token + "=b\n", false, false},
+		{"neither", "X=1\n", true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), ".env")
+			if err := os.WriteFile(path, []byte(tt.env), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			idpMissing, tokenMissing, err := MissingComposeWebhookKeys(path)
+			if err != nil || idpMissing != tt.idpMissing || tokenMissing != tt.tokenMissing {
+				t.Errorf("missing = %v, %v (%v), want %v, %v", idpMissing, tokenMissing, err, tt.idpMissing, tt.tokenMissing)
+			}
+		})
+	}
+}
+
+func TestMissingComposeWebhookKeys_Files(t *testing.T) {
+	dir := t.TempDir()
+	if idp, token, err := MissingComposeWebhookKeys(filepath.Join(dir, ".env")); err != nil || !idp || !token {
+		t.Errorf("no file: missing = %v, %v (%v), want both and no error", idp, token, err)
+	}
+	// A file that cannot be read may hold the keys, so nothing may be renewed on it.
+	if _, _, err := MissingComposeWebhookKeys(dir); err == nil {
+		t.Error("a file that cannot be read was taken for one without keys")
+	}
+}
+
+// The stored value an empty one must not replace is the one the API reads, wherever it stands.
+func TestUpdateComposeEnv_KeepsTheValueTheAPIReads(t *testing.T) {
+	const key = "ZITADEL_WEBHOOK_IDP_SYNC_KEY"
+	path := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(path, []byte(key+"=\n"+key+"=stored\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateComposeEnv(path, [][2]string{{key, ""}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readEnv(t, path)[key]; got != "stored" {
+		t.Errorf("%s = %q, want the stored key", key, got)
 	}
 }

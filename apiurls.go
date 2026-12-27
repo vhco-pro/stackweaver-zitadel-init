@@ -176,7 +176,7 @@ func registerAPIURLs() error {
 			return fmt.Errorf("registering the back-channel logout URI: %w", err)
 		}
 	}
-	if _, _, err := client.ConfigureActions(zitadel.ActionsOptions{BaseURL: urls.actionsBase, RequireExisting: true}); err != nil {
+	if _, err := client.ConfigureActions(zitadel.ActionsOptions{BaseURL: urls.actionsBase, RequireExisting: true}); err != nil {
 		return fmt.Errorf("pointing the Actions targets at the API: %w", err)
 	}
 	return nil
