@@ -5,12 +5,15 @@ package output
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/config"
+	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/dirlock"
+	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/envfile"
 )
 
 // ComposeEnvWrittenMessage reports the file WriteComposeEnv updated, by the name it has where the
@@ -25,6 +28,13 @@ func ComposeEnvWrittenMessage() string {
 // `docker compose up -d` recreates the services whose configuration changed.
 func ComposeClosingMessage() string {
 	return "Configuration written. Services that were already running before this run do not have the new values yet: apply them with `docker compose up -d`."
+}
+
+// ComposeRecreateAPIMessage tells the user how a running API gets a webhook signing key this run
+// recovered. The API reads the keys when it starts, and `docker compose up -d` leaves a container
+// alone whose configuration it worked out before this run wrote the key.
+func ComposeRecreateAPIMessage() string {
+	return "An API that was started without this key, or with an older one, gets it when you recreate it after this run: docker compose up -d --force-recreate api"
 }
 
 // BFFClient is the confidential client the API uses to complete browser sign-in. ClientSecret is
@@ -63,6 +73,23 @@ func HasStoredComposeBFFSecret(envPath string) bool {
 	return false
 }
 
+// The deploy/.env keys holding the signing keys of the Zitadel Actions webhooks.
+const (
+	composeIDPSyncKey         = "ZITADEL_WEBHOOK_IDP_SYNC_KEY"
+	composeComplementTokenKey = "ZITADEL_WEBHOOK_COMPLEMENT_TOKEN_KEY" //nolint:gosec // G101: a variable name, not a credential
+)
+
+// MissingComposeWebhookKeys reports which webhook signing keys the env file does not hold. A file
+// that exists and cannot be read is an error, never a missing key: a key may be renewed on this answer.
+func MissingComposeWebhookKeys(envPath string) (idpSync, complementToken bool, err error) {
+	b, err := os.ReadFile(filepath.Clean(envPath))
+	if err != nil && !os.IsNotExist(err) {
+		return false, false, fmt.Errorf("reading %s: %w", envPath, err)
+	}
+	stored := envfile.Generated(b)
+	return stored[composeIDPSyncKey] == "", stored[composeComplementTokenKey] == "", nil
+}
+
 // renameFile is os.Rename, replaceable in tests to fail the last step of a write.
 var renameFile = os.Rename
 
@@ -75,19 +102,43 @@ var renameFile = os.Rename
 // it, and a write that fails, or a run killed mid-write, leaves the previous file whole. The file
 // keeps its permissions. Note the replace gives the file a new inode: a container that bind-mounts
 // the file itself (not its directory) sees the version that existed when it started.
+//
+// It reads and writes under the lock export-secrets takes, so neither works on a file the other is
+// changing.
 func UpdateComposeEnv(envPath string, managed [][2]string) error {
+	unlock, err := lockEnvDir(envPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return updateComposeEnvLocked(envPath, managed)
+}
+
+// lockDir is dirlock.Acquire, replaceable in tests by one of a file system without locks.
+var lockDir = dirlock.Acquire
+
+// lockEnvDir locks the directory of the env file, which it creates when it is missing. A file
+// system that cannot lock is no reason to lose a secret Zitadel returns once: the run goes on.
+func lockEnvDir(envPath string) (unlock func(), err error) {
+	dir := filepath.Dir(envPath)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return nil, fmt.Errorf("creating %s: %w", dir, err)
+	}
+	unlock, err = lockDir(dir, dirlock.DefaultWait)
+	if errors.Is(err, dirlock.ErrUnsupported) {
+		fmt.Printf("⚠️  Writing .env without a lock (%v); do not run export-secrets at the same time\n", err)
+		return func() {}, nil
+	}
+	return unlock, err
+}
+
+// updateComposeEnvLocked is UpdateComposeEnv for a caller that holds the lock.
+func updateComposeEnvLocked(envPath string, managed [][2]string) error {
 	existing, err := os.ReadFile(filepath.Clean(envPath))
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("reading %s: %w", envPath, err)
 	}
-	stored := map[string]string{}
-	for _, line := range strings.Split(string(existing), "\n") {
-		if k, v, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(strings.TrimSpace(line), "#") {
-			if _, seen := stored[strings.TrimSpace(k)]; !seen {
-				stored[strings.TrimSpace(k)] = v
-			}
-		}
-	}
+	stored := envfile.Generated(existing) // what the API reads, so that is what stays
 	merged := make([][2]string, 0, len(managed))
 	for _, kv := range managed {
 		if kv[1] == "" && stored[kv[0]] != "" {
@@ -98,11 +149,9 @@ func UpdateComposeEnv(envPath string, managed [][2]string) error {
 	return writeFileAtomic(envPath, []byte(mergeEnv(string(existing), merged)))
 }
 
+// writeFileAtomic replaces path. The caller holds the lock of its directory, which exists.
 func writeFileAtomic(path string, data []byte) (err error) {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return fmt.Errorf("creating %s: %w", dir, err)
-	}
 	mode := os.FileMode(0o644)
 	if fi, statErr := os.Stat(path); statErr == nil {
 		mode = fi.Mode().Perm()
@@ -164,6 +213,11 @@ func WriteComposeEnv(envPath, projectRoot, apiClientID, apiClientSecret, loginSe
 		tlsMode = "external"
 	}
 
+	unlock, err := lockEnvDir(envPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	existing, _ := os.ReadFile(filepath.Clean(envPath))
 	hosted, err := hostedSecret(string(existing))
 	if err != nil {
@@ -175,7 +229,7 @@ func WriteComposeEnv(envPath, projectRoot, apiClientID, apiClientSecret, loginSe
 	// the init container; replacing it wiped those values on every init run.
 	// An empty derived value (Zitadel does not return secrets for existing
 	// objects) keeps the stored one.
-	if err := UpdateComposeEnv(envPath, [][2]string{
+	if err := updateComposeEnvLocked(envPath, [][2]string{
 		// The hosted launchers register with it and the API accepts it (#933, D9, D14).
 		{"STACKWEAVER_HOSTED_SECRET", hosted},
 		{"ZITADEL_API_CLIENT_ID", apiClientID},
@@ -185,8 +239,8 @@ func WriteComposeEnv(envPath, projectRoot, apiClientID, apiClientSecret, loginSe
 		{"ZITADEL_ISSUER", issuerURL},
 		{"ZITADEL_EXTERNAL_HOST", externalHost},
 		{"ZITADEL_TLS_MODE", tlsMode},
-		{"ZITADEL_WEBHOOK_IDP_SYNC_KEY", idpSyncKey},
-		{"ZITADEL_WEBHOOK_COMPLEMENT_TOKEN_KEY", complementTokenKey},
+		{composeIDPSyncKey, idpSyncKey},
+		{composeComplementTokenKey, complementTokenKey},
 		{"ZITADEL_BFF_CLIENT_ID", bff.ClientID},
 		{composeBFFSecretKey, bff.ClientSecret},
 	}); err != nil {

@@ -13,8 +13,8 @@ import (
 
 // preserveExisting returns newValue if non-empty, otherwise falls back to the
 // existing value from the K8s Secret. This prevents overwriting valid credentials
-// with empty strings when Zitadel doesn't return the value on GET (e.g.
-// client-secret and webhook signing keys are only returned on first creation).
+// with empty strings: Zitadel returns a client secret only when it makes one, and a
+// webhook signing key is asked for only when none is stored.
 func preserveExisting(newValue string, existing map[string]string, key string) string {
 	if newValue != "" {
 		return newValue
@@ -47,14 +47,11 @@ func WriteKubernetesSecret(kc *k8s.Client, apiClientID, apiClientSecret, loginSe
 	keyClientID := config.EnvOrDefault("K8S_KEY_CLIENT_ID", "client-id")
 	keyClientSecret := config.EnvOrDefault("K8S_KEY_CLIENT_SECRET", "client-secret")
 	keyLoginToken := config.EnvOrDefault("K8S_KEY_LOGIN_SERVICE_USER_TOKEN", "login-service-user-token")
-	keyIdpSyncKey := config.EnvOrDefault("K8S_KEY_WEBHOOK_IDP_SYNC_KEY", "webhook-idp-sync-key")
-	keyComplementTokenKey := config.EnvOrDefault("K8S_KEY_WEBHOOK_COMPLEMENT_TOKEN_KEY", "webhook-complement-token-key")
+	keyIdpSyncKey, keyComplementTokenKey := webhookSecretKeys()
 	keyBFFClientID := config.EnvOrDefault("K8S_KEY_BFF_CLIENT_ID", "bff-client-id")
 	keyBFFClientSecret := bffSecretKey()
 
-	// Read existing secret values so we can preserve them when Zitadel doesn't
-	// return the value (client-secret and webhook signing keys are only returned
-	// on first creation, not on subsequent Get calls).
+	// Read existing secret values so we can preserve those this run has no value for.
 	existing, err := kc.ReadAllSecretKeys(secretName, namespace)
 	if err != nil {
 		return fmt.Errorf("read existing zitadel secret %q: %w", secretName, err)
@@ -82,9 +79,31 @@ func bffSecretKey() string {
 	return config.EnvOrDefault("K8S_KEY_BFF_CLIENT_SECRET", "bff-client-secret")
 }
 
+// webhookSecretKeys are the Zitadel Secret keys holding the signing keys of the Actions webhooks.
+func webhookSecretKeys() (idpSync, complementToken string) {
+	return config.EnvOrDefault("K8S_KEY_WEBHOOK_IDP_SYNC_KEY", "webhook-idp-sync-key"),
+		config.EnvOrDefault("K8S_KEY_WEBHOOK_COMPLEMENT_TOKEN_KEY", "webhook-complement-token-key")
+}
+
 // HasStoredKubernetesBFFSecret reports whether the Zitadel Secret already holds a BFF client
 // secret, so an existing BFF app is not given a new secret on every pod start.
 func HasStoredKubernetesBFFSecret(kc *k8s.Client) (bool, error) {
+	stored, err := storedZitadelSecret(kc)
+	return stored[bffSecretKey()] != "", err
+}
+
+// MissingKubernetesWebhookKeys reports which webhook signing keys the Zitadel Secret does not hold.
+// A Secret that cannot be read is an error, never a missing key: a key may be renewed on this answer.
+func MissingKubernetesWebhookKeys(kc *k8s.Client) (idpSync, complementToken bool, err error) {
+	stored, err := storedZitadelSecret(kc)
+	if err != nil {
+		return false, false, err
+	}
+	idpSyncKey, complementTokenKey := webhookSecretKeys()
+	return stored[idpSyncKey] == "", stored[complementTokenKey] == "", nil
+}
+
+func storedZitadelSecret(kc *k8s.Client) (map[string]string, error) {
 	secretName := os.Getenv("K8S_SECRET_NAME")
 	namespace := os.Getenv("K8S_NAMESPACE")
 	if namespace == "" {
@@ -93,11 +112,11 @@ func HasStoredKubernetesBFFSecret(kc *k8s.Client) (bool, error) {
 		}
 	}
 	if secretName == "" || namespace == "" {
-		return false, fmt.Errorf("K8S_SECRET_NAME and K8S_NAMESPACE must be set")
+		return nil, fmt.Errorf("K8S_SECRET_NAME and K8S_NAMESPACE must be set")
 	}
 	existing, err := kc.ReadAllSecretKeys(secretName, namespace)
 	if err != nil {
-		return false, fmt.Errorf("reading the zitadel secret %q: %w", secretName, err)
+		return nil, fmt.Errorf("reading the zitadel secret %q: %w", secretName, err)
 	}
-	return existing[bffSecretKey()] != "", nil
+	return existing, nil
 }

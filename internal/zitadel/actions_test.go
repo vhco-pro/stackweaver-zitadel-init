@@ -18,6 +18,10 @@ type fakeActions struct {
 	updates    []*actionV2.UpdateTargetRequest
 	created    int
 	executions int
+	// withholdKey makes a renewal answer without the new key.
+	withholdKey bool
+	// executionErr is what SetExecution returns.
+	executionErr error
 }
 
 func (f *fakeActions) ListTargets(context.Context, *actionV2.ListTargetsRequest, ...grpc.CallOption) (*actionV2.ListTargetsResponse, error) {
@@ -27,11 +31,22 @@ func (f *fakeActions) ListTargets(context.Context, *actionV2.ListTargetsRequest,
 func (f *fakeActions) UpdateTarget(_ context.Context, in *actionV2.UpdateTargetRequest, _ ...grpc.CallOption) (*actionV2.UpdateTargetResponse, error) {
 	f.updates = append(f.updates, in)
 	for _, t := range f.targets {
-		if t.GetId() == in.GetId() && in.Endpoint != nil {
+		if t.GetId() != in.GetId() {
+			continue
+		}
+		if in.Endpoint != nil {
 			t.Endpoint = in.GetEndpoint()
 		}
+		if in.ExpirationSigningKey != nil && !f.withholdKey {
+			t.SigningKey = "renewed-" + t.GetId()
+		}
 	}
-	return &actionV2.UpdateTargetResponse{}, nil
+	resp := &actionV2.UpdateTargetResponse{}
+	if in.ExpirationSigningKey != nil && !f.withholdKey {
+		key := "renewed-" + in.GetId()
+		resp.SigningKey = &key
+	}
+	return resp, nil
 }
 
 func (f *fakeActions) CreateTarget(_ context.Context, in *actionV2.CreateTargetRequest, _ ...grpc.CallOption) (*actionV2.CreateTargetResponse, error) {
@@ -47,12 +62,12 @@ func TestGetOrCreateTarget_RepairsAStaleEndpointWithoutRotatingTheKey(t *testing
 	}}
 	c := &Client{ctx: context.Background(), actionService: f}
 
-	id, key, err := c.getOrCreateTarget("stackweaver-complement-token", "http://api:8022/api/v2/zitadel/actions/complement-token", true)
+	target, err := c.getOrCreateTarget("stackweaver-complement-token", "http://api:8022/api/v2/zitadel/actions/complement-token", true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if id != "t1" || key != "" {
-		t.Errorf("got id %q key %q, want the existing target and no new key", id, key)
+	if target != (webhookTarget{id: "t1"}) {
+		t.Errorf("got %+v, want the existing target and no key", target)
 	}
 	if len(f.updates) != 1 {
 		t.Fatalf("updates = %d, want 1", len(f.updates))
@@ -74,7 +89,7 @@ func TestGetOrCreateTarget_LeavesACorrectTargetAlone(t *testing.T) {
 	f := &fakeActions{targets: []*actionV2.Target{{Id: "t2", Name: "stackweaver-idp-sync", Endpoint: endpoint}}}
 	c := &Client{ctx: context.Background(), actionService: f}
 
-	if _, _, err := c.getOrCreateTarget("stackweaver-idp-sync", endpoint, true); err != nil {
+	if _, err := c.getOrCreateTarget("stackweaver-idp-sync", endpoint, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.updates) != 0 || f.created != 0 {
@@ -90,7 +105,7 @@ func TestGetOrCreateTarget_KeepsAHandCorrectedTargetWithoutAConfiguredURL(t *tes
 	}}
 	c := &Client{ctx: context.Background(), actionService: f}
 
-	if _, _, err := c.getOrCreateTarget("stackweaver-complement-token", "http://localhost:8022/api/v2/zitadel/actions/complement-token", false); err != nil {
+	if _, err := c.getOrCreateTarget("stackweaver-complement-token", "http://localhost:8022/api/v2/zitadel/actions/complement-token", false, false); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.updates) != 0 {

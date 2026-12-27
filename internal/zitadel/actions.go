@@ -27,37 +27,74 @@ func (c *Client) findTargetByName(name string) (*actionV2.Target, error) {
 	return nil, nil
 }
 
+// webhookTarget is a target of ours in Zitadel.
+type webhookTarget struct {
+	id string
+	// signingKey is empty when the target existed and the caller has its key.
+	signingKey string
+	// recovered reports that signingKey is that of a target that already existed.
+	recovered bool
+}
+
 // getOrCreateTarget creates an Actions V2 target or updates it if it already exists.
-// Returns the target ID and the signing key (only available on create/update).
 // repair moves an existing target to endpoint when they differ. Callers set it only when the
 // endpoint was configured explicitly: a target someone corrected in Zitadel must not be moved back
 // to the localhost fallback.
-func (c *Client) getOrCreateTarget(name, endpoint string, repair bool) (string, string, error) {
+// keyMissing says that the caller holds no signing key of an existing target and will store the one
+// returned. That is the key Zitadel signs with now. Only when Zitadel has none to return does the
+// target get a new one, which is in force at once: a receiver with an older key then refuses its
+// calls.
+func (c *Client) getOrCreateTarget(name, endpoint string, repair, keyMissing bool) (webhookTarget, error) {
 	existing, err := c.findTargetByName(name)
 	if err != nil {
-		return "", "", err
+		return webhookTarget{}, err
 	}
 
 	timeout := durationpb.New(10 * time.Second)
 
 	if existing != nil {
-		// The signing key is never rotated here: Compose reads .env before zitadel-init runs, so
-		// the API would keep the old key. A wrong endpoint is repaired, though, because an install
-		// whose targets were registered at an address Zitadel cannot reach never receives a call.
-		// Setting only the endpoint keeps the key.
-		if repair && existing.GetEndpoint() != endpoint {
-			if _, err := c.actionService.UpdateTarget(c.ctx, &actionV2.UpdateTargetRequest{
-				Id:       existing.GetId(),
-				Endpoint: &endpoint,
-			}); err != nil {
-				return "", "", fmt.Errorf("updating the endpoint of target %q: %w", name, err)
+		target := webhookTarget{id: existing.GetId()}
+		if keyMissing {
+			target.signingKey, target.recovered = existing.GetSigningKey(), true
+		}
+		renew := keyMissing && target.signingKey == ""
+
+		// A wrong endpoint is repaired, because an install whose targets were registered at an
+		// address Zitadel cannot reach never receives a call. Setting only the endpoint keeps the
+		// key, which a running API may hold.
+		update := &actionV2.UpdateTargetRequest{Id: target.id}
+		move := repair && existing.GetEndpoint() != endpoint
+		if move {
+			update.Endpoint = &endpoint
+		}
+		if renew {
+			update.ExpirationSigningKey = durationpb.New(0) // the only expiry Zitadel accepts for the old key
+		}
+		if move || renew {
+			resp, err := c.actionService.UpdateTarget(c.ctx, update)
+			if err != nil {
+				return webhookTarget{}, fmt.Errorf("updating target %q: %w", name, err)
 			}
+			if renew {
+				target.signingKey = resp.GetSigningKey()
+			}
+		}
+		if keyMissing && target.signingKey == "" {
+			return webhookTarget{}, fmt.Errorf("renewing the signing key of target %q: Zitadel returned no key", name)
+		}
+
+		if move {
 			fmt.Printf("✅ Moved target '%s' to %s\n", name, endpoint)
 		} else {
-			fmt.Printf("✅ Using existing target '%s': %s\n", name, existing.GetId())
+			fmt.Printf("✅ Using existing target '%s': %s\n", name, target.id)
 		}
-		// Return empty signing key, caller will preserve existing key from .env
-		return existing.GetId(), "", nil
+		switch {
+		case renew:
+			fmt.Printf("⚠️  Made a new signing key for target '%s': none was stored and Zitadel returned none. An API that is already running refuses this webhook until it has the new key\n", name)
+		case keyMissing:
+			fmt.Printf("✅ Read the signing key of target '%s' back from Zitadel, because none was stored. It did not change\n", name)
+		}
+		return target, nil
 	}
 
 	// Create new target
@@ -72,13 +109,11 @@ func (c *Client) getOrCreateTarget(name, endpoint string, repair bool) (string, 
 		Endpoint: endpoint,
 	})
 	if err != nil {
-		return "", "", fmt.Errorf("failed to create target '%s': %w", name, err)
+		return webhookTarget{}, fmt.Errorf("failed to create target '%s': %w", name, err)
 	}
 
-	targetID := resp.GetId()
-	signingKey := resp.GetSigningKey()
-	fmt.Printf("✅ Created target '%s': %s\n", name, targetID)
-	return targetID, signingKey, nil
+	fmt.Printf("✅ Created target '%s': %s\n", name, resp.GetId())
+	return webhookTarget{id: resp.GetId(), signingKey: resp.GetSigningKey()}, nil
 }
 
 // setExecution creates or updates an Actions V2 execution that binds a target to a condition.
@@ -158,6 +193,21 @@ type ActionsOptions struct {
 	// RequireExisting is the api-urls run: it moves existing targets to BaseURL and never creates
 	// one, because a created target's signing key would not reach the API already running.
 	RequireExisting bool
+	// IDPSyncKeyMissing and ComplementTokenKeyMissing ask for the signing key of an existing target.
+	// Set one only when no key is stored for that target and this run stores the one returned.
+	IDPSyncKeyMissing, ComplementTokenKeyMissing bool
+	// APIAdvice tells the operator how a running API gets a recovered key. It is printed as soon as
+	// there is one, because a later step may still end the run.
+	APIAdvice string
+}
+
+// WebhookKeys are the signing keys the API verifies the webhooks with. One that is empty is
+// already stored.
+type WebhookKeys struct {
+	IDPSync, ComplementToken string
+	// Recovered reports that a key was missing for a target that already existed, so an API may be
+	// running without it or with an older one.
+	Recovered bool
 }
 
 // ConfigureActions sets up Zitadel Actions V2 for SSO group claim passthrough.
@@ -181,14 +231,15 @@ type ActionsOptions struct {
 //	The webhook reads the sso_groups metadata and includes it as a custom claim in the JWT,
 //	which StackWeaver then uses for automatic team assignment.
 //
-// Returns the signing keys of targets it created, so they can be passed to the API server.
-func (c *Client) ConfigureActions(opts ActionsOptions) (idpSyncKey, complementTokenKey string, err error) {
+// Returns the signing keys of the targets it created and those opts names as missing, so they can be
+// passed to the API server.
+func (c *Client) ConfigureActions(opts ActionsOptions) (WebhookKeys, error) {
 	azureClientID := os.Getenv("AZURE_AD_CLIENT_ID")
 	oidcClientID := os.Getenv("OIDC_IDP_CLIENT_ID")
 
 	if azureClientID == "" && oidcClientID == "" {
 		// No external IdPs configured, skip actions
-		return "", "", nil
+		return WebhookKeys{}, nil
 	}
 
 	fmt.Println()
@@ -212,10 +263,10 @@ func (c *Client) ConfigureActions(opts ActionsOptions) (idpSyncKey, complementTo
 		for _, name := range []string{idpSyncTargetName, complementTokenTargetName} {
 			existing, err := c.findTargetByName(name)
 			if err != nil {
-				return "", "", err
+				return WebhookKeys{}, err
 			}
 			if existing == nil {
-				return "", "", fmt.Errorf("target %q does not exist; zitadel-init creates it, so run zitadel-init first", name)
+				return WebhookKeys{}, fmt.Errorf("target %q does not exist; zitadel-init creates it, so run zitadel-init first", name)
 			}
 		}
 	} else {
@@ -226,16 +277,22 @@ func (c *Client) ConfigureActions(opts ActionsOptions) (idpSyncKey, complementTo
 	// Target 1: IDP Sync webhook
 	// Receives the RetrieveIdentityProviderIntent response with IdP claims.
 	// Extracts groups and stores them as user metadata.
-	idpSyncTargetID, idpSyncSigningKey, err := c.getOrCreateTarget(idpSyncTargetName, base+idpSyncPath, repair)
+	idpSync, err := c.getOrCreateTarget(idpSyncTargetName, base+idpSyncPath, repair, opts.IDPSyncKeyMissing)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to create IDP sync target: %w", err)
+		return WebhookKeys{}, fmt.Errorf("failed to create IDP sync target: %w", err)
+	}
+	if idpSync.recovered {
+		fmt.Printf("ℹ️  %s\n", opts.APIAdvice)
 	}
 
 	// Target 2: Complement Token webhook
 	// Reads user metadata and appends sso_groups claim to access tokens.
-	complementTokenTargetID, complementTokenSigningKey, err := c.getOrCreateTarget(complementTokenTargetName, base+complementTokenPath, repair)
+	complementToken, err := c.getOrCreateTarget(complementTokenTargetName, base+complementTokenPath, repair, opts.ComplementTokenKeyMissing)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to create complement token target: %w", err)
+		return WebhookKeys{}, fmt.Errorf("failed to create complement token target: %w", err)
+	}
+	if complementToken.recovered {
+		fmt.Printf("ℹ️  %s\n", opts.APIAdvice)
 	}
 
 	// Execution 1: Trigger IDP Sync after external authentication
@@ -250,10 +307,10 @@ func (c *Client) ConfigureActions(opts ActionsOptions) (idpSyncKey, complementTo
 				},
 			},
 		},
-		idpSyncTargetID,
+		idpSync.id,
 	)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to set IDP sync execution: %w", err)
+		return WebhookKeys{}, fmt.Errorf("failed to set IDP sync execution: %w", err)
 	}
 	fmt.Println("✅ Set execution: Response on RetrieveIdentityProviderIntent → IDP Sync webhook")
 
@@ -267,12 +324,16 @@ func (c *Client) ConfigureActions(opts ActionsOptions) (idpSyncKey, complementTo
 				},
 			},
 		},
-		complementTokenTargetID,
+		complementToken.id,
 	)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to set complement token execution: %w", err)
+		return WebhookKeys{}, fmt.Errorf("failed to set complement token execution: %w", err)
 	}
 	fmt.Println("✅ Set execution: Function preaccesstoken → Complement Token webhook")
 
-	return idpSyncSigningKey, complementTokenSigningKey, nil
+	return WebhookKeys{
+		IDPSync:         idpSync.signingKey,
+		ComplementToken: complementToken.signingKey,
+		Recovered:       idpSync.recovered || complementToken.recovered,
+	}, nil
 }

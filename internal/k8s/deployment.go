@@ -101,15 +101,20 @@ func (k *Client) RestartDeployment(deploymentName, namespace, zitadelSecretName 
 	return nil
 }
 
+const apiDeploymentVar = "K8S_API_DEPLOYMENT"
+
 // RestartConsumers restarts the API and frontend deployments
 // (skipping any that aren't found or that Reloader already watches).
 // The login-ui container was removed in favor of the in-frontend custom login UI;
 // its env var is no longer emitted by the chart.
-func RestartConsumers(k *Client) {
+//
+// A failure is printed as a warning. That of the API is returned as well, because an API that needs
+// a value this run stored does not get it without the restart.
+func RestartConsumers(k *Client) (apiErr error) {
 	secretName := os.Getenv("K8S_SECRET_NAME")
 	namespace := os.Getenv("K8S_NAMESPACE")
 
-	for _, envVar := range []string{"K8S_API_DEPLOYMENT", "K8S_FRONTEND_DEPLOYMENT"} {
+	for _, envVar := range []string{apiDeploymentVar, "K8S_FRONTEND_DEPLOYMENT"} {
 		name := os.Getenv(envVar)
 		if name == "" {
 			continue
@@ -117,6 +122,10 @@ func RestartConsumers(k *Client) {
 		fmt.Printf("  → restarting %q ...\n", name)
 		if err := k.RestartDeployment(name, namespace, secretName); err != nil {
 			fmt.Printf("  ⚠️  restart %q: %v\n", name, err)
+			if envVar == apiDeploymentVar {
+				apiErr = fmt.Errorf("restarting deployment %q: %w", name, err)
+			}
 		}
 	}
+	return apiErr
 }
