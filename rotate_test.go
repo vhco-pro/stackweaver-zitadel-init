@@ -4,13 +4,22 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/k8s"
 	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/output"
 	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/rotation"
+	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/zitadel"
 )
 
 func TestRotationRetriesAtTheNextIdleCheck(t *testing.T) {
@@ -91,6 +100,380 @@ type rotationTestClient struct {
 	closed        bool
 	authenticated bool
 	waitForAuth   bool
+}
+
+func TestSidecarReconcilesApplicationsBetweenTokenChecks(t *testing.T) {
+	t.Setenv("K8S_SECRET_NAME", "zitadel")
+	t.Setenv("K8S_NAMESPACE", "stackweaver")
+	t.Setenv("K8S_API_DEPLOYMENT", "stackweaver-api")
+	t.Setenv("K8S_KEY_ADMIN_PAT", "admin-pat")
+	t.Setenv("K8S_KEY_ADMIN_PAT_ID", "admin-pat-id")
+	t.Setenv("K8S_KEY_LOGIN_SERVICE_USER_TOKEN", "login-service-user-token")
+	t.Setenv("K8S_KEY_LOGIN_SERVICE_USER_TOKEN_ID", "login-service-user-token-id")
+	t.Setenv("K8S_KEY_CLIENT_ID", "client-id")
+	t.Setenv("K8S_KEY_CLIENT_SECRET", "client-secret")
+	t.Setenv("K8S_KEY_BFF_CLIENT_ID", "bff-client-id")
+	t.Setenv("K8S_KEY_BFF_CLIENT_SECRET", "bff-client-secret")
+	t.Setenv("FRONTEND_REDIRECT_URI", "https://stackweaver.example/auth/callback")
+	t.Setenv("FRONTEND_POST_LOGOUT_URI", "https://stackweaver.example")
+	root := t.TempDir()
+	initConfig := filepath.Join(root, "deploy", "zitadel-init.yaml")
+	if err := os.Mkdir(filepath.Dir(initConfig), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		data := map[string]string{
+			"admin-pat": "admin-token", "admin-pat-id": "admin-id",
+			output.LoginTokenKey(): "login-token", output.LoginTokenIDKey(): "login-id",
+			"client-id": "api-id", "client-secret": "api-secret",
+		}
+		store := &appTestStore{firstBootStore: firstBootStore{data: data}, refuse: []int{2}}
+		old := &rotationTestClient{}
+		client := &appTestClient{rotationTestClient: &rotationTestClient{
+			list: func(_ context.Context, user string) ([]rotation.PAT, error) {
+				return []rotation.PAT{{ID: user + "-id", Expires: time.Now().Add(rotation.Lifetime)}}, nil
+			},
+		}, t: t}
+		apps := appReconciler{projectRoot: root, projectID: "proj", store: store, writeSecret: store}
+		type deploymentState struct {
+			Metadata struct {
+				ResourceVersion string `json:"resourceVersion"`
+			} `json:"metadata"`
+			Spec struct {
+				Template struct {
+					Metadata struct {
+						Annotations map[string]string `json:"annotations"`
+					} `json:"metadata"`
+				} `json:"template"`
+			} `json:"spec"`
+		}
+		var deployment deploymentState
+		deployment.Metadata.ResourceVersion = "1"
+		patches := 0
+		kc := k8s.NewClientWithHTTP(&http.Client{Transport: deploymentTransport(func(w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path != "/apis/apps/v1/namespaces/stackweaver/deployments/stackweaver-api" {
+				t.Errorf("unexpected Deployment request path %q", req.URL.Path)
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			switch req.Method {
+			case http.MethodGet:
+				if err := json.NewEncoder(w).Encode(deployment); err != nil {
+					t.Error(err)
+				}
+			case http.MethodPatch:
+				var patch deploymentState
+				if err := json.NewDecoder(req.Body).Decode(&patch); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if patch.Metadata.ResourceVersion != deployment.Metadata.ResourceVersion {
+					t.Error("Deployment patch did not use the version it read")
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
+				deployment.Spec = patch.Spec
+				patches++
+				_, _ = io.WriteString(w, "{}")
+			default:
+				t.Errorf("unexpected Deployment request method %q", req.Method)
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
+		})}, "http://kubernetes.test", "test-token")
+		r := tokenRotator{kc: kc, store: store, now: time.Now, newClient: func(token string) (rotationClient, error) {
+			if token != "admin-token" {
+				t.Fatal("opening the wrong admin client")
+			}
+			return client, nil
+		}}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go r.rotateForever(ctx, old, "old-admin-token", apps.reconcile)
+		synctest.Wait()
+		if !old.closed || client.creations != 1 || data["bff-client-id"] != "" || client.deactivations != 0 || patches != 0 ||
+			data[output.BFFIssueKey] != output.BFFIssuePending || data[output.RevisionKey()] != "" {
+			t.Fatalf("first check must create the missing app and defer handoff after the rejected write. Creations = %d, deactivations = %d", client.creations, client.deactivations)
+		}
+
+		time.Sleep(handoffInterval)
+		synctest.Wait()
+		if client.checks != 2 || client.creations != 1 || data["bff-client-id"] != "bff-id" || data["bff-client-secret"] != "bff-secret" {
+			t.Fatalf("the next check must save the original credentials without recreating the app. Checks = %d, creations = %d", client.checks, client.creations)
+		}
+		rev := data[output.RevisionKey()]
+		if patches != 1 || rev == "" || deployment.Spec.Template.Metadata.Annotations[k8s.RevisionAnnotation] != rev {
+			t.Fatalf("publishing BFF credentials must patch the Deployment once at revision %q, got %d patches", rev, patches)
+		}
+		if data[output.BFFIssueKey] != "" {
+			t.Fatal("storing the BFF credentials must remove the marker")
+		}
+		if client.deactivations != 1 {
+			t.Fatalf("publishing BFF credentials must retire the public app, got %d deactivations", client.deactivations)
+		}
+		if data["client-id"] != "api-id" || data["client-secret"] != "api-secret" || data[output.LoginTokenKey()] != "login-token" {
+			t.Fatal("app reconciliation changed existing API credentials or the login PAT")
+		}
+		if err := os.WriteFile(initConfig, []byte("frontend_redirect_uris: [https://extra.example/auth/callback]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(handoffInterval)
+		synctest.Wait()
+		if client.checks != 3 || len(client.redirectURIs) != 2 || client.redirectURIs[0] != "https://extra.example/auth/callback" {
+			t.Fatalf("the settings-only check must reload the redirects, got %v after %d checks", client.redirectURIs, client.checks)
+		}
+		if patches != 1 || store.writes != 2 || data[output.RevisionKey()] != rev {
+			t.Fatalf("the settings-only check must leave the Secret and Deployment alone, got %d Secret writes and %d Deployment patches in total", store.writes, patches)
+		}
+	})
+}
+
+// Run the fake Kubernetes HTTP handler synchronously on the loop test's clock.
+type deploymentTransport http.HandlerFunc
+
+func (d deploymentTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		defer req.Body.Close()
+	}
+	w := httptest.NewRecorder()
+	d(w, req)
+	return w.Result(), nil
+}
+
+type appTestClient struct {
+	*rotationTestClient
+	t                                *testing.T
+	apiErr, bffErr                   error
+	checks, creations, deactivations int
+	reissues                         int
+	redirectURIs                     []string
+}
+
+func (c *appTestClient) GetOrCreateAPIApp(_ context.Context, _, storedID string) (string, string, error) {
+	if storedID != "api-id" {
+		c.t.Errorf("API lookup got stored ID %q, want api-id", storedID)
+	}
+	if c.apiErr != nil {
+		return "", "", c.apiErr
+	}
+	return "api-id", "", nil
+}
+
+func (c *appTestClient) WaitForOIDCProjection(id string, _ time.Duration) bool {
+	return id == "bff-id"
+}
+
+func (c *appTestClient) GetOrCreateBFFApp(_ context.Context, _ string, stored zitadel.BFFCredentials, redirectURIs, _ []string, _ string) (string, string, error) {
+	c.checks++
+	c.redirectURIs = redirectURIs
+	if c.creations > 0 && stored.HaveSecret {
+		return "bff-id", "", c.bffErr
+	}
+	if stored.HaveSecret || (c.creations > 0) != stored.MayIssue {
+		c.t.Errorf("BFF lookup number %d after %d creations got %+v", c.checks, c.creations, stored)
+	}
+	if stored.BeforeIssue != nil {
+		if err := stored.BeforeIssue(); err != nil {
+			return "", "", err
+		}
+	}
+	if c.creations > 0 {
+		c.reissues++
+		return "bff-id", "bff-secret-2", nil
+	}
+	c.creations++
+	return "bff-id", "bff-secret", nil
+}
+
+func (c *appTestClient) DeactivatePublicFrontendApp(context.Context, string) error {
+	if c.deactivations == 0 {
+		c.deactivations++
+	}
+	return nil
+}
+
+// appTestStore refuses the write attempts listed in refuse, counted from 1.
+type appTestStore struct {
+	firstBootStore
+	refuse           []int
+	attempts, writes int
+}
+
+func TestAppReconcilerContinuesAfterUnresolvedAPIApp(t *testing.T) {
+	t.Setenv("K8S_SECRET_NAME", "zitadel")
+	t.Setenv("K8S_NAMESPACE", "stackweaver")
+	t.Setenv("K8S_KEY_CLIENT_ID", "client-id")
+	t.Setenv("K8S_KEY_CLIENT_SECRET", "client-secret")
+	t.Setenv("K8S_KEY_BFF_CLIENT_ID", "bff-client-id")
+	t.Setenv("K8S_KEY_BFF_CLIENT_SECRET", "bff-client-secret")
+	data := map[string]string{
+		"client-id": "api-id", "client-secret": "api-secret",
+		"bff-client-id": "bff-id", "bff-client-secret": "bff-secret",
+		output.RevisionKey(): "original",
+	}
+	store := &appTestStore{firstBootStore: firstBootStore{data: data}}
+	apps := appReconciler{projectRoot: t.TempDir(), projectID: "proj", store: store, writeSecret: store}
+	mismatch := errors.New("resolving the stored API app: app not found")
+	client := &appTestClient{t: t, apiErr: mismatch, creations: 1}
+	if err := apps.reconcile(t.Context(), client); !errors.Is(err, mismatch) {
+		t.Fatalf("want the API lookup error, got %v", err)
+	}
+	if client.checks != 1 || client.deactivations != 1 {
+		t.Fatalf("a stale API ID blocked the BFF or public app check, got %d BFF checks and %d deactivations",
+			client.checks, client.deactivations)
+	}
+	if store.attempts != 0 || data[output.RevisionKey()] != "original" {
+		t.Fatal("an API lookup failure with working BFF credentials changed the Secret")
+	}
+}
+
+func TestAppReconcilerDiscardsSupersededCredentials(t *testing.T) {
+	t.Setenv("K8S_SECRET_NAME", "zitadel")
+	t.Setenv("K8S_NAMESPACE", "stackweaver")
+	t.Setenv("K8S_KEY_CLIENT_ID", "client-id")
+	t.Setenv("K8S_KEY_CLIENT_SECRET", "client-secret")
+	t.Setenv("K8S_KEY_BFF_CLIENT_ID", "bff-client-id")
+	t.Setenv("K8S_KEY_BFF_CLIENT_SECRET", "bff-client-secret")
+	for _, tt := range []struct {
+		name, id, secret string
+	}{
+		{"operator repair", "bff-id", "operator-secret"},
+		{"already published", "bff-id", "bff-secret"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data := map[string]string{
+				"client-id": "api-id", "client-secret": "api-secret",
+				output.RevisionKey(): "original",
+			}
+			store := &appTestStore{firstBootStore: firstBootStore{data: data}, refuse: []int{2}}
+			apps := appReconciler{projectRoot: t.TempDir(), projectID: "proj", store: store, writeSecret: store}
+			client := &appTestClient{t: t}
+			if err := apps.reconcile(t.Context(), client); err == nil || client.creations != 1 || store.attempts != 2 {
+				t.Fatalf("want issued credentials and a rejected Secret write, got %v", err)
+			}
+
+			data["bff-client-id"], data["bff-client-secret"] = tt.id, tt.secret
+			data[output.RevisionKey()] = "published"
+			if err := apps.flush(); err != nil {
+				t.Fatal(err)
+			}
+			if data["bff-client-id"] != tt.id || data["bff-client-secret"] != tt.secret ||
+				data[output.RevisionKey()] != "published" || data[output.BFFIssueKey] != "" {
+				t.Fatal("retry replaced the published BFF credentials or advanced their revision")
+			}
+			delete(data, "bff-client-id")
+			delete(data, "bff-client-secret")
+			if err := apps.flush(); err != nil || data["bff-client-id"] != "" {
+				t.Fatalf("retry retained a candidate after seeing published credentials, got %v", err)
+			}
+		})
+	}
+}
+
+func appTestSetup(t *testing.T, refuse ...int) (*appTestStore, *appReconciler) {
+	t.Helper()
+	t.Setenv("K8S_SECRET_NAME", "zitadel")
+	t.Setenv("K8S_NAMESPACE", "stackweaver")
+	for key, name := range map[string]string{
+		"K8S_KEY_CLIENT_ID": "client-id", "K8S_KEY_CLIENT_SECRET": "client-secret",
+		"K8S_KEY_BFF_CLIENT_ID": "bff-client-id", "K8S_KEY_BFF_CLIENT_SECRET": "bff-client-secret",
+		"K8S_KEY_LOGIN_SERVICE_USER_TOKEN": "login-token", "K8S_KEY_LOGIN_SERVICE_USER_TOKEN_ID": "login-token-id",
+		"K8S_KEY_WEBHOOK_IDP_SYNC_KEY": "idp-sync-key", "K8S_KEY_WEBHOOK_COMPLEMENT_TOKEN_KEY": "complement-token-key",
+	} {
+		t.Setenv(key, name)
+	}
+	store := &appTestStore{firstBootStore: firstBootStore{data: map[string]string{"client-id": "api-id", "client-secret": "api-secret"}}, refuse: refuse}
+	return store, &appReconciler{projectRoot: t.TempDir(), projectID: "proj", store: store, writeSecret: store}
+}
+
+func TestAppReconcilerCreatesNoBFFAppWithoutItsMarker(t *testing.T) {
+	store, apps := appTestSetup(t, 1)
+	client := &appTestClient{t: t}
+	if err := apps.reconcile(t.Context(), client); err == nil || client.creations != 0 {
+		t.Fatalf("created %d apps although the marker was refused, error %v", client.creations, err)
+	}
+	if err := apps.reconcile(t.Context(), client); err != nil || client.creations != 1 || store.data["bff-client-secret"] != "bff-secret" {
+		t.Fatalf("the next pass must create the app and store its secret, got %d creations and %v", client.creations, err)
+	}
+}
+
+// A process that stops between the app's creation and the Secret write takes the only copy of the
+// client secret with it. The marker it left lets the next process issue another one.
+func TestAppReconcilerIssuesANewSecretAfterARestart(t *testing.T) {
+	store, apps := appTestSetup(t, 2)
+	client := &appTestClient{t: t}
+	if err := apps.reconcile(t.Context(), client); err == nil {
+		t.Fatal("want the refused Secret write reported")
+	}
+	restarted := &appReconciler{projectRoot: apps.projectRoot, projectID: "proj", store: store, writeSecret: store}
+	if err := restarted.reconcile(t.Context(), client); err != nil {
+		t.Fatal(err)
+	}
+	if client.reissues != 1 || store.data["bff-client-secret"] != "bff-secret-2" || store.data[output.BFFIssueKey] != "" {
+		t.Fatalf("got %d new secrets and marker %q", client.reissues, store.data[output.BFFIssueKey])
+	}
+	// The marker is gone, so a secret that disappears later is the operator's to recover.
+	delete(store.data, "bff-client-secret")
+	observed, err := readAppCredentials(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.observedApps = observed
+	if creds := restarted.bffCredentials(); creds.MayIssue || creds.HaveSecret || creds.ClientID != "bff-id" {
+		t.Fatalf("a secret lost without a marker must not be replaced, got %+v", creds)
+	}
+}
+
+func TestAppReconcilerKeepsEverythingStartupIssuedUntilItIsStored(t *testing.T) {
+	store, apps := appTestSetup(t, 2)
+	client := &appTestClient{t: t}
+	if err := apps.provision(t.Context(), client); err != nil {
+		t.Fatal(err)
+	}
+	apps.login = output.LoginToken{Token: "login", ID: "login-1"}
+	apps.webhook = zitadel.WebhookKeys{IDPSync: "idp", ComplementToken: "complement"}
+	if err := apps.flush(); err == nil {
+		t.Fatal("want the refused Secret write reported")
+	}
+	if err := apps.reconcile(t.Context(), client); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{
+		"bff-client-id": "bff-id", "bff-client-secret": "bff-secret", "login-token": "login", "login-token-id": "login-1",
+		"idp-sync-key": "idp", "complement-token-key": "complement",
+	} {
+		if store.data[key] != want {
+			t.Errorf("%s was not stored by the retry", key)
+		}
+	}
+	if client.creations != 1 || client.reissues != 0 || client.deactivations != 1 {
+		t.Errorf("got %d creations, %d new secrets, %d deactivations", client.creations, client.reissues, client.deactivations)
+	}
+}
+
+func TestAppReconcilerRetiresThePublicAppWhenSettingsFail(t *testing.T) {
+	store, apps := appTestSetup(t)
+	store.data["bff-client-id"], store.data["bff-client-secret"] = "bff-id", "bff-secret"
+	client := &appTestClient{t: t, creations: 1, bffErr: errors.New("updating the BFF app: refused")}
+	if err := apps.reconcile(t.Context(), client); !errors.Is(err, client.bffErr) || client.deactivations != 1 {
+		t.Fatalf("got %d deactivations and error %v", client.deactivations, err)
+	}
+}
+
+func (s *appTestStore) UpdateSecret(_, _ string, build func(map[string]string) map[string]string) (bool, error) {
+	patch := build(s.data)
+	if len(patch) == 0 {
+		return false, nil
+	}
+	s.attempts++
+	if slices.Contains(s.refuse, s.attempts) {
+		return false, errors.New("patching the Secret: temporarily unavailable")
+	}
+	s.writes++
+	_, err := s.WriteIfUnchanged("1", patch)
+	return err == nil, err
 }
 
 func (c *rotationTestClient) MyUserID(ctx context.Context) (string, error) {

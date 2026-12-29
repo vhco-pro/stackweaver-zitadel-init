@@ -144,16 +144,14 @@ func (r tokenRotator) rotateLogin(ctx context.Context, client rotationClient) er
 		return err
 	}
 	fmt.Println("--- Rolling the API to the new login service PAT ---")
-	return finishCredentialHandoff(r.kc, client, r.now().Add(30*time.Second))
+	return r.finishCredentialHandoff(client, r.now().Add(30*time.Second))
 }
 
-// handoffInterval is how often the idle sidecar finishes a credential handoff a provisioning run
-// left open, such as a restart its deadline cut off.
+// handoffInterval is how often the sidecar reconciles apps and finishes pending credential handoffs.
 const handoffInterval = 5 * time.Minute
 
-// rotateForever is the idle sidecar's loop: a token check at once and every rotationInterval,
-// and the credential handoff every handoffInterval.
-func (r tokenRotator) rotateForever(ctx context.Context, client rotationClient, token string) {
+// rotateForever checks tokens on their own schedule and reconciles apps before each credential handoff.
+func (r tokenRotator) rotateForever(ctx context.Context, client rotationClient, token string, reconcileApps func(context.Context, rotationClient) error) {
 	defer func() { _ = client.Close() }()
 	var lastRotation time.Time
 	for {
@@ -164,7 +162,13 @@ func (r tokenRotator) rotateForever(ctx context.Context, client rotationClient, 
 		}); err != nil {
 			r.reportRotationFailure(err)
 		}
-		if err := finishCredentialHandoff(r.kc, client, r.now().Add(30*time.Second)); err != nil {
+		appCtx, cancelApps := context.WithTimeout(ctx, 2*time.Minute)
+		appErr := reconcileApps(appCtx, client)
+		cancelApps()
+		if appErr != nil {
+			fmt.Printf("❌ ERROR: Reconciling Zitadel apps: %v. Retrying in %s.\n", appErr, handoffInterval)
+		}
+		if err := r.finishCredentialHandoff(client, r.now().Add(30*time.Second)); err != nil {
 			fmt.Printf("⚠️  Credential handoff: %v\n", err)
 		}
 		select {
@@ -213,9 +217,8 @@ func (r tokenRotator) reportRotationFailure(err error) {
 
 // finishCredentialHandoff rolls the API to the current Secret revision once Zitadel resolves
 // the BFF app. It rechecks the revision before patching.
-func finishCredentialHandoff(kc *k8s.Client, client rotationClient, deadline time.Time) error {
-	name, namespace := os.Getenv("K8S_SECRET_NAME"), k8s.SecretNamespace()
-	data, err := kc.ReadAllSecretKeys(name, namespace)
+func (r tokenRotator) finishCredentialHandoff(client rotationClient, deadline time.Time) error {
+	data, _, err := r.store.Read()
 	if err != nil {
 		return err
 	}
@@ -224,14 +227,14 @@ func finishCredentialHandoff(kc *k8s.Client, client rotationClient, deadline tim
 		return nil
 	}
 	bffID := data[config.EnvOrDefault("K8S_KEY_BFF_CLIENT_ID", "bff-client-id")]
-	return k8s.ConsumersAtRevision(kc, namespace, rev, func() bool {
+	return k8s.ConsumersAtRevision(r.kc, k8s.SecretNamespace(), rev, func() bool {
 		if bffID == "" {
 			return true
 		}
 		left := time.Until(deadline)
 		return left > 0 && client.WaitForOIDCProjection(bffID, left)
 	}, func() bool {
-		stored, err := kc.ReadAllSecretKeys(name, namespace)
+		stored, _, err := r.store.Read()
 		return err == nil && stored[output.RevisionKey()] == rev
 	})
 }
@@ -245,6 +248,7 @@ func adminRotationSpec(userID string) rotation.Spec {
 
 type rotationClient interface {
 	bootstrapClient
+	applicationClient
 	LoginServiceUserID(context.Context) (string, error)
 	WaitForOIDCProjection(string, time.Duration) bool
 	Close() error
