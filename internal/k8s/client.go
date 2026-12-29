@@ -71,15 +71,17 @@ func NewClient() (*Client, error) {
 
 	host := os.Getenv("KUBERNETES_SERVICE_HOST")
 	port := os.Getenv("KUBERNETES_SERVICE_PORT")
-	return &Client{
-		http: &http.Client{
-			Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}},
-			Timeout:   15 * time.Second,
-		},
-		token:     strings.TrimSpace(string(token)),
-		tokenFile: TokenPath,
-		apiBase:   fmt.Sprintf("https://%s:%s", host, port),
-	}, nil
+	client := NewClientWithHTTP(&http.Client{
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}},
+		Timeout:   15 * time.Second,
+	}, fmt.Sprintf("https://%s:%s", host, port), strings.TrimSpace(string(token)))
+	client.tokenFile = TokenPath
+	return client, nil
+}
+
+// NewClientWithHTTP creates a client with the supplied transport and Kubernetes API endpoint.
+func NewClientWithHTTP(client *http.Client, apiBase, token string) *Client {
+	return &Client{http: client, apiBase: apiBase, token: token}
 }
 
 // bearer returns the current ServiceAccount token: the file's when it can be read, else the one

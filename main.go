@@ -200,23 +200,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Load extra redirect URIs from zitadel-init.yaml config
-	initCfg := config.LoadZitadelInitConfig(projectRoot)
-	var extraRedirectURIs, extraPostLogoutURIs []string
-	if initCfg != nil {
-		extraRedirectURIs = initCfg.FrontendRedirectURIs
-		extraPostLogoutURIs = initCfg.FrontendPostLogoutRedirectURIs
-	}
-
-	// Also read redirect URIs from environment variables (used by the Helm chart
-	// to inject the production app URL without requiring a mounted config file).
-	if v := os.Getenv("FRONTEND_REDIRECT_URI"); v != "" {
-		extraRedirectURIs = append(extraRedirectURIs, v)
-	}
-	if v := os.Getenv("FRONTEND_POST_LOGOUT_URI"); v != "" {
-		extraPostLogoutURIs = append(extraPostLogoutURIs, v)
-	}
-
 	// The settings that name the API. On a fresh Compose install the api host does not resolve
 	// yet, so they wait for the api-urls run (see apiurls.go).
 	apiURLSettings := loadAPIURLs(os.Getenv)
@@ -243,6 +226,7 @@ func main() {
 		loginUserID, loginServiceToken string
 		loginTokenID, previousLoginID  string
 		webhookKeys                    zitadel.WebhookKeys
+		apps                           *appReconciler // Kubernetes only: startup and the loop share it
 	)
 	ensureKubernetesClient := func() error {
 		if kc != nil {
@@ -254,41 +238,45 @@ func main() {
 		}
 		return nil
 	}
-	steps := []provisionStep{
-		{"API app", func() ([][2]string, error) {
-			var err error
-			apiClientID, apiClientSecret, err = client.GetOrCreateAPIApp(orgID, projectID)
-			return [][2]string{{"ZITADEL_API_CLIENT_ID", apiClientID}, {"ZITADEL_API_CLIENT_SECRET", apiClientSecret}}, err
-		}},
-		// The confidential BFF app the API uses to complete browser sign-in. Zitadel returns its
-		// secret only at creation, so it is regenerated when none is stored yet.
-		{"BFF app", func() ([][2]string, error) {
-			var bffHasSecret bool
-			if k8s.IsRunning() {
-				if err := ensureKubernetesClient(); err != nil {
-					return nil, err
-				}
-				has, err := output.HasStoredKubernetesBFFSecret(kc)
-				if err != nil {
-					return nil, fmt.Errorf("reading the stored BFF client secret: %w", err)
-				}
-				bffHasSecret = has
-			} else {
-				bffHasSecret = output.HasStoredComposeBFFSecret(envPath)
-			}
-			// The localhost origin is for the Compose installs, which run on it; a deployment that
-			// names its own redirect URI (the Helm chart) does not get it.
-			redirectURIs, postLogoutURIs := zitadel.DefaultRedirectURIs(extraRedirectURIs, extraPostLogoutURIs, os.Getenv("FRONTEND_REDIRECT_URI") == "")
-			id, secret, err := client.GetOrCreateBFFApp(projectID, redirectURIs, postLogoutURIs, bffBackChannelURI, bffHasSecret)
-			bff = output.BFFClient{ClientID: id, ClientSecret: secret}
-			return [][2]string{{"ZITADEL_BFF_CLIENT_ID", id}, {"ZITADEL_BFF_CLIENT_SECRET", secret}}, err
-		}},
-		// Browser sign-in goes through the BFF app only. An install from before it has a public
-		// frontend app, which is retired: left active, a script on the SPA's origin could start its
-		// own code flow with it and hold tokens in the page again. A fresh install never creates one.
-		{"public frontend app", func() ([][2]string, error) {
-			return nil, client.DeactivatePublicFrontendApp(projectID)
-		}},
+	var steps []provisionStep
+	if k8s.IsRunning() {
+		if err := ensureKubernetesClient(); err != nil {
+			fmt.Printf("❌ %v\n", err)
+			os.Exit(1)
+		}
+		store := secretStore{kc: kc, name: os.Getenv("K8S_SECRET_NAME"), namespace: k8s.SecretNamespace()}
+		apps = &appReconciler{projectRoot: projectRoot, projectID: projectID, store: store, writeSecret: kc}
+		// The sidecar shares the Zitadel pod. Keep it running on an app error so other
+		// provisioning can finish and the periodic check can retry the failed app.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		err := apps.provision(ctx, client)
+		cancel()
+		if err != nil {
+			fmt.Printf("⚠️  Reconciling Zitadel apps: %v\n", err)
+		}
+		apiClientID, bff = apps.apiID, apps.bff
+	} else {
+		steps = []provisionStep{
+			{"API app", func() ([][2]string, error) {
+				var err error
+				apiClientID, apiClientSecret, err = client.GetOrCreateAPIApp(context.Background(), projectID, "")
+				return [][2]string{{"ZITADEL_API_CLIENT_ID", apiClientID}, {"ZITADEL_API_CLIENT_SECRET", apiClientSecret}}, err
+			}},
+			{"BFF app", func() ([][2]string, error) {
+				redirectURIs, postLogoutURIs := loadAppRedirects(projectRoot)
+				// The env file this run writes is the only consumer's copy, so a secret missing
+				// from it can be issued again.
+				stored := zitadel.BFFCredentials{HaveSecret: output.HasStoredComposeBFFSecret(envPath), MayIssue: true}
+				id, secret, err := client.GetOrCreateBFFApp(context.Background(), projectID, stored, redirectURIs, postLogoutURIs, bffBackChannelURI)
+				bff = output.BFFClient{ClientID: id, ClientSecret: secret}
+				return [][2]string{{"ZITADEL_BFF_CLIENT_ID", id}, {"ZITADEL_BFF_CLIENT_SECRET", secret}}, err
+			}},
+			{"public frontend app", func() ([][2]string, error) {
+				return nil, client.DeactivatePublicFrontendApp(context.Background(), projectID)
+			}},
+		}
+	}
+	steps = append(steps, []provisionStep{
 		// The login service user and its PAT for the Login v2 UI.
 		{"login service user", func() ([][2]string, error) {
 			lifetime := 5 * 365 * 24 * time.Hour
@@ -370,7 +358,7 @@ func main() {
 			webhookKeys, err = client.ConfigureActions(actionsOptions)
 			return [][2]string{{"ZITADEL_WEBHOOK_IDP_SYNC_KEY", webhookKeys.IDPSync}, {"ZITADEL_WEBHOOK_COMPLEMENT_TOKEN_KEY", webhookKeys.ComplementToken}}, err
 		}},
-	}
+	}...)
 	// Identity mail (#829): in Compose this container is separate from Zitadel, so a failure here
 	// stops the run loudly. In Kubernetes the Helm reconcile Job owns these steps, because a crash
 	// loop in this sidecar would take the whole Zitadel pod, and every login, down with it.
@@ -395,10 +383,17 @@ func main() {
 			fmt.Printf("❌ %v\n", err)
 			os.Exit(1)
 		}
-		login := output.LoginToken{Token: loginServiceToken, ID: loginTokenID, PreviousID: previousLoginID}
-		if err := output.WriteKubernetesSecret(kc, apiClientID, apiClientSecret, login, webhookKeys.IDPSync, webhookKeys.ComplementToken, bff); err != nil {
-			fmt.Printf("❌ %v\n", err)
-			os.Exit(1)
+		apps.login = output.LoginToken{Token: loginServiceToken, ID: loginTokenID, PreviousID: previousLoginID}
+		apps.webhook = webhookKeys
+		// A refused write does not stop the sidecar: it shares the pod with Zitadel, and the loop
+		// below still holds the values and tries again.
+		writeErr := apps.flush()
+		if writeErr != nil {
+			fmt.Printf("❌ ERROR: Storing the Zitadel credentials: %v. The sidecar tries again.\n", writeErr)
+		} else if bff.ClientID != "" {
+			if err := client.DeactivatePublicFrontendApp(context.Background(), projectID); err != nil {
+				fmt.Printf("⚠️  Reconciling the public frontend app: %v\n", err)
+			}
 		}
 		if patFromFile {
 			if err := newTokenRotator(kc, internalAddr, domain).storeFirstBootPAT(client, accessToken, stalePAT); err != nil {
@@ -407,14 +402,17 @@ func main() {
 			}
 		}
 
-		// Allow the OIDC projection to catch up on a fresh instance before rolling the API.
-		handoffErr := finishCredentialHandoff(kc, client, time.Now().Add(30*time.Minute))
-		if err := restartResult(webhookKeys.Recovered, handoffErr); err != nil {
-			fmt.Printf("❌ %v\n", err)
-			os.Exit(1)
-		}
-		if handoffErr != nil {
-			fmt.Printf("⚠️  Credential handoff: %v\n", handoffErr)
+		// Allow the OIDC projection to catch up on a fresh instance before rolling the API. With
+		// nothing stored yet there is nothing to hand off, and the loop does it after its write.
+		if writeErr == nil {
+			handoffErr := newTokenRotator(kc, internalAddr, domain).finishCredentialHandoff(client, time.Now().Add(30*time.Minute))
+			if err := restartResult(webhookKeys.Recovered, handoffErr); err != nil {
+				fmt.Printf("❌ %v\n", err)
+				os.Exit(1)
+			}
+			if handoffErr != nil {
+				fmt.Printf("⚠️  Credential handoff: %v\n", handoffErr)
+			}
 		}
 	} else {
 		if err := output.WriteComposeEnv(envPath, projectRoot, apiClientID, apiClientSecret, loginServiceToken, loginUserID, webhookKeys.IDPSync, webhookKeys.ComplementToken, bff); err != nil {
@@ -450,8 +448,9 @@ func main() {
 				fmt.Printf("⚠️  Health server error: %v\n", err)
 			}
 		}()
-		fmt.Println("Provisioning complete. The sidecar will check token expiry periodically.")
-		newTokenRotator(kc, internalAddr, domain).rotateForever(context.Background(), client, accessToken)
+		fmt.Println("Provisioning complete. The sidecar will reconcile apps and check token expiry periodically.")
+		rotator := newTokenRotator(kc, internalAddr, domain)
+		rotator.rotateForever(context.Background(), client, accessToken, apps.reconcile)
 	}
 
 	fmt.Println(output.ComposeClosingMessage())

@@ -154,7 +154,7 @@ func TestConfigureActions_NoIdPConfiguresNothing(t *testing.T) {
 func TestEnsureBFFBackChannelLogout_AddsTheURIOnceToAnAppCreatedWithout(t *testing.T) {
 	f := newFakeApps()
 	c := clientWithApps(f)
-	if _, _, err := c.GetOrCreateBFFApp("proj", bffRedirect, bffPostLogout, "", false); err != nil {
+	if _, _, err := c.GetOrCreateBFFApp(t.Context(), "proj", BFFCredentials{}, bffRedirect, bffPostLogout, ""); err != nil {
 		t.Fatalf("first run: %v", err)
 	}
 	if got := f.created.GetBackChannelLogoutUri(); got != "" {
