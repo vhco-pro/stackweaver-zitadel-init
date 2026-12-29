@@ -16,7 +16,7 @@ permissions: {}
 jobs:
   analyze:
     if: ${{ github.event.repository.visibility == 'public' }}
-    uses: vhco-pro/.github/.github/workflows/reusable-codeql-go.yml@2a656bf728d45570e5fb75b91348918f8e3119d0 # v1.2.7
+    uses: vhco-pro/.github/.github/workflows/reusable-codeql-go.yml@a3141be83b91c5ccb01903c80aa9ef42714bf9e7 # v1.2.9
     with:
       # Track go.mod (synced from the monorepo) so the analyzer never falls behind the
       # module's Go requirement; CodeQL runs with GOTOOLCHAIN=local and cannot self-upgrade.

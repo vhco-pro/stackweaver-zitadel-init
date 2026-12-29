@@ -16,7 +16,7 @@ permissions: {}
 
 jobs:
   scorecard:
-    uses: vhco-pro/.github/.github/workflows/reusable-scorecard.yml@2a656bf728d45570e5fb75b91348918f8e3119d0 # v1.2.7
+    uses: vhco-pro/.github/.github/workflows/reusable-scorecard.yml@a3141be83b91c5ccb01903c80aa9ef42714bf9e7 # v1.2.9
     secrets: inherit
     if: github.event.repository.visibility == 'public'
     permissions:
