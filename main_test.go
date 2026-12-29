@@ -11,6 +11,34 @@ import (
 	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/export"
 )
 
+func TestAdminPATStartupRecoveryPreservesTheSecret(t *testing.T) {
+	for _, tc := range []struct {
+		name, message string
+	}{
+		{"rejected", rejectedAdminPATMessage},
+		{"missing", missingAdminPATMessage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, destructive := range []string{"delete", "reinstall"} {
+				if strings.Contains(tc.message, destructive) {
+					t.Errorf("startup recovery recommends %q", destructive)
+				}
+			}
+			for _, step := range []string{
+				"Keep the Zitadel Secret and its master key",
+				"IAM_OWNER machine user",
+				"configured admin PAT key (admin-pat by default)",
+				"set admin-pat-id to an empty string",
+				"restart the Zitadel pod",
+			} {
+				if !strings.Contains(tc.message, step) {
+					t.Errorf("startup recovery omits %q", step)
+				}
+			}
+		})
+	}
+}
+
 func TestExportSecretsCommand(t *testing.T) {
 	for _, tt := range []struct {
 		name       string

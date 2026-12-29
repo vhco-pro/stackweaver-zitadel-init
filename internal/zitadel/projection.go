@@ -3,6 +3,7 @@
 package zitadel
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,7 +16,8 @@ import (
 // On a fresh install, Zitadel's projection workers may take minutes to catch up with the
 // event backlog from initial setup. Without this wait, consumer pods restart with a valid
 // client ID but Zitadel returns Errors.App.NotFound until the projection is ready.
-func (c *Client) WaitForOIDCProjection(clientID string, timeout time.Duration) {
+// It reports whether the client resolved within timeout.
+func (c *Client) WaitForOIDCProjection(clientID string, timeout time.Duration) bool {
 	fmt.Printf("⏳ Waiting for OIDC projection to index client %s (timeout %v)...\n", clientID, timeout)
 	deadline := time.Now().Add(timeout)
 
@@ -37,19 +39,27 @@ func (c *Client) WaitForOIDCProjection(clientID string, timeout time.Duration) {
 	for time.Now().Before(deadline) {
 		req, err := http.NewRequest(http.MethodGet, authorizeURL, nil)
 		if err != nil {
-			time.Sleep(pollInterval)
+			time.Sleep(min(pollInterval, max(0, time.Until(deadline))))
 			continue
 		}
 		// Set Host header to match ExternalDomain so Zitadel resolves the instance
 		req.Host = c.domain
 
-		resp, err := httpClient.Do(req)
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		resp, err := httpClient.Do(req.WithContext(ctx))
 		if err != nil {
-			time.Sleep(pollInterval)
+			cancel()
+			time.Sleep(min(pollInterval, max(0, time.Until(deadline))))
 			continue
 		}
-		body, _ := io.ReadAll(resp.Body)
+		body, readErr := io.ReadAll(resp.Body)
 		resp.Body.Close()
+		cancel()
+		if readErr != nil {
+			// A body cut off by the deadline cannot tell App.NotFound from a resolved client.
+			time.Sleep(min(pollInterval, max(0, time.Until(deadline))))
+			continue
+		}
 
 		// 302 = client found, Zitadel redirected to login UI, projection ready.
 		// 400 with Errors.App.NotFound = projection hasn't indexed the client yet.
@@ -58,11 +68,11 @@ func (c *Client) WaitForOIDCProjection(clientID string, timeout time.Duration) {
 		//   the client lookup succeeded. Treat this as ready too.
 		if resp.StatusCode == http.StatusFound {
 			fmt.Printf("✅ OIDC projection ready (client resolvable, got 302)\n")
-			return
+			return true
 		}
 		if resp.StatusCode == http.StatusBadRequest && !strings.Contains(string(body), "App.NotFound") {
 			fmt.Printf("✅ OIDC projection ready (client resolvable, got 400 on redirect_uri validation)\n")
-			return
+			return true
 		}
 
 		if time.Since(lastLog) >= logInterval {
@@ -70,8 +80,9 @@ func (c *Client) WaitForOIDCProjection(clientID string, timeout time.Duration) {
 			fmt.Printf("   Still waiting for OIDC projection (%v elapsed, status=%d)...\n", elapsed, resp.StatusCode)
 			lastLog = time.Now()
 		}
-		time.Sleep(pollInterval)
+		time.Sleep(min(pollInterval, max(0, time.Until(deadline))))
 	}
 
-	fmt.Printf("⚠️  Timed out waiting for OIDC projection after %v, proceeding anyway\n", timeout)
+	fmt.Printf("⚠️  Timed out waiting for OIDC projection after %v\n", timeout)
+	return false
 }

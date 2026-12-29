@@ -105,6 +105,8 @@ func (c *Client) Admin() admin.AdminServiceClient { return c.adminService }
 // Management returns the Zitadel management (org-level) service.
 func (c *Client) Management() management.ManagementServiceClient { return c.mgmtService }
 
+func (c *Client) Close() error { return c.api.Close() }
+
 // WaitForReady polls the gRPC endpoint until Zitadel is reachable.
 func WaitForReady(grpcAddr string) error {
 	if grpcAddr == "" {
