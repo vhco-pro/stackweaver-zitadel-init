@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -16,13 +15,8 @@ import (
 	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/zitadel"
 )
 
-// Two Zitadel settings name the API: the BFF app's back-channel logout URI and the Actions
-// targets. Zitadel resolves a URL's host when it saves it, and in Compose the api container starts
-// only after zitadel-init has succeeded, so on a fresh install neither can be saved by the first
-// run. The first run therefore leaves them out while the api host does not resolve, and the
-// api-urls run (ZITADEL_INIT_MODE=api-urls, a one-shot Compose service that waits for the API to be
-// healthy) adds them. On a stack whose API is already running, the first run saves them as before
-// and the api-urls run only confirms them.
+// Zitadel resolves the BFF logout URI's host when it saves it. On a fresh Compose
+// install the API starts after provisioning, so api-urls registers the URI once the API is healthy.
 
 // apiURLsOnly reports whether this run is the Compose api-urls run.
 func apiURLsOnly(getenv func(string) string) bool {
@@ -52,37 +46,29 @@ func apiURLsToken(getenv func(string) string, readFile func(string) ([]byte, err
 // apiURLs are the settings that point Zitadel at the API.
 type apiURLs struct {
 	backChannelLogout string // ZITADEL_BFF_BACKCHANNEL_LOGOUT_URI
-	actionsBase       string // ACTIONS_API_BASE_URL
 }
 
 func loadAPIURLs(getenv func(string) string) apiURLs {
 	return apiURLs{
 		backChannelLogout: getenv("ZITADEL_BFF_BACKCHANNEL_LOGOUT_URI"),
-		actionsBase:       getenv("ACTIONS_API_BASE_URL"),
 	}
 }
 
-// pendingPath is where the first run parks new Actions targets until the api-urls run moves them:
-// on Zitadel itself, which resolves because it is the server being called.
-const pendingPath = "/stackweaver-api-pending"
-
-// firstRun returns what the full provisioning run registers: the back-channel logout URI ("" to
-// leave it for the api-urls run) and the Actions options. It defers only in Compose and only while
-// a configured api host does not resolve, which is exactly when Zitadel would refuse to save it.
-// Kubernetes never defers: a Service name resolves before its pods are ready.
-func (u apiURLs) firstRun(kubernetes bool, internalAddr string, lookup func(host string) error) (string, zitadel.ActionsOptions) {
-	actions := zitadel.ActionsOptions{BaseURL: u.actionsBase}
+// firstRun returns the back-channel logout URI the full provisioning run registers, "" to leave it
+// for the api-urls run. It defers only in Compose and only while the configured api host does not
+// resolve, which is exactly when Zitadel would refuse to save it. Kubernetes never defers: a
+// Service name resolves before its pods are ready.
+func (u apiURLs) firstRun(kubernetes bool, lookup func(host string) error) string {
 	if kubernetes || u.resolvable(lookup) {
-		return u.backChannelLogout, actions
+		return u.backChannelLogout
 	}
-	actions.PendingBase = "http://" + internalAddr + pendingPath
-	return "", actions
+	return ""
 }
 
 // resolvable reports whether every configured URL's host resolves. A URL that does not parse, or
 // names an IP address, is left for Zitadel to judge.
 func (u apiURLs) resolvable(lookup func(host string) error) bool {
-	for _, raw := range []string{u.backChannelLogout, u.actionsBase} {
+	for _, raw := range []string{u.backChannelLogout} {
 		if raw == "" {
 			continue
 		}
@@ -134,7 +120,7 @@ func runProvisionSteps(steps []provisionStep, record func([][2]string) error) er
 // runAPIURLs is the entry point of the Compose api-urls run.
 func runAPIURLs() {
 	fmt.Println("==========================================")
-	fmt.Println("Zitadel API URLs (back-channel logout, Actions targets)")
+	fmt.Println("Zitadel API URLs (back-channel logout)")
 	fmt.Println("==========================================")
 	if err := registerAPIURLs(); err != nil {
 		fmt.Printf("❌ %v\n", err)
@@ -157,27 +143,21 @@ func registerAPIURLs() error {
 		return fmt.Errorf("creating the Zitadel client: %w", err)
 	}
 	urls := loadAPIURLs(os.Getenv)
-	if urls.backChannelLogout == "" && urls.actionsBase == "" {
-		return errors.New("neither ZITADEL_BFF_BACKCHANNEL_LOGOUT_URI nor ACTIONS_API_BASE_URL is set; nothing to register")
-	}
 
-	orgID, err := client.GetOrCreateOrg("IAC Platform")
-	if err != nil {
-		return fmt.Errorf("finding the organization: %w", err)
-	}
-	projectID, err := client.GetOrCreateProject(orgID, "IAC Platform Project")
-	if err != nil {
-		return fmt.Errorf("finding the project: %w", err)
-	}
 	if urls.backChannelLogout != "" {
+		orgID, err := client.GetOrCreateOrg("IAC Platform")
+		if err != nil {
+			return fmt.Errorf("finding the organization: %w", err)
+		}
+		projectID, err := client.GetOrCreateProject(orgID, "IAC Platform Project")
+		if err != nil {
+			return fmt.Errorf("finding the project: %w", err)
+		}
 		fmt.Println()
 		fmt.Printf("--- BFF back-channel logout URI: %s ---\n", urls.backChannelLogout)
 		if err := client.EnsureBFFBackChannelLogout(projectID, urls.backChannelLogout); err != nil {
 			return fmt.Errorf("registering the back-channel logout URI: %w", err)
 		}
-	}
-	if _, err := client.ConfigureActions(zitadel.ActionsOptions{BaseURL: urls.actionsBase, RequireExisting: true}); err != nil {
-		return fmt.Errorf("pointing the Actions targets at the API: %w", err)
 	}
 	return nil
 }

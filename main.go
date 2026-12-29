@@ -203,10 +203,10 @@ func main() {
 	// The settings that name the API. On a fresh Compose install the api host does not resolve
 	// yet, so they wait for the api-urls run (see apiurls.go).
 	apiURLSettings := loadAPIURLs(os.Getenv)
-	bffBackChannelURI, actionsOptions := apiURLSettings.firstRun(k8s.IsRunning(), internalAddr, lookupHost)
-	if bffBackChannelURI != apiURLSettings.backChannelLogout || actionsOptions.PendingBase != "" {
-		fmt.Println("ℹ️  The api host does not resolve yet (a fresh install): the BFF back-channel logout URI and the Actions")
-		fmt.Println("   target addresses are registered by the api-urls run (zitadel-api-urls) once the API is healthy")
+	bffBackChannelURI := apiURLSettings.firstRun(k8s.IsRunning(), lookupHost)
+	if bffBackChannelURI != apiURLSettings.backChannelLogout {
+		fmt.Println("ℹ️  The api host does not resolve yet (a fresh install): the BFF back-channel logout URI is")
+		fmt.Println("   registered by the api-urls run (zitadel-api-urls) once the API is healthy")
 	}
 
 	// In Compose every value is recorded in the env file the moment Zitadel returns it, so a run
@@ -225,7 +225,6 @@ func main() {
 		bff                            output.BFFClient
 		loginUserID, loginServiceToken string
 		loginTokenID, previousLoginID  string
-		webhookKeys                    zitadel.WebhookKeys
 		apps                           *appReconciler // Kubernetes only: startup and the loop share it
 	)
 	ensureKubernetesClient := func() error {
@@ -336,28 +335,6 @@ func main() {
 		{"identity providers", func() ([][2]string, error) {
 			return nil, client.ConfigureIdentityProviders()
 		}},
-		// Zitadel Actions V2 for SSO group claim passthrough: external webhooks instead of embedded
-		// JavaScript (V1 doesn't work with Login V2), only when an external IdP is set up.
-		{"Zitadel Actions", func() ([][2]string, error) {
-			// A target whose signing key is no longer stored gets it back here; without the key the
-			// API refuses every call of that webhook.
-			var err error
-			if k8s.IsRunning() {
-				if err = ensureKubernetesClient(); err != nil {
-					return nil, err
-				}
-				actionsOptions.APIAdvice = "This run restarts the API once the key is stored"
-				actionsOptions.IDPSyncKeyMissing, actionsOptions.ComplementTokenKeyMissing, err = output.MissingKubernetesWebhookKeys(kc)
-			} else {
-				actionsOptions.APIAdvice = output.ComposeRecreateAPIMessage()
-				actionsOptions.IDPSyncKeyMissing, actionsOptions.ComplementTokenKeyMissing, err = output.MissingComposeWebhookKeys(envPath)
-			}
-			if err != nil {
-				return nil, fmt.Errorf("looking for the stored webhook signing keys: %w", err)
-			}
-			webhookKeys, err = client.ConfigureActions(actionsOptions)
-			return [][2]string{{"ZITADEL_WEBHOOK_IDP_SYNC_KEY", webhookKeys.IDPSync}, {"ZITADEL_WEBHOOK_COMPLEMENT_TOKEN_KEY", webhookKeys.ComplementToken}}, err
-		}},
 	}...)
 	// Identity mail (#829): in Compose this container is separate from Zitadel, so a failure here
 	// stops the run loudly. In Kubernetes the Helm reconcile Job owns these steps, because a crash
@@ -384,7 +361,6 @@ func main() {
 			os.Exit(1)
 		}
 		apps.login = output.LoginToken{Token: loginServiceToken, ID: loginTokenID, PreviousID: previousLoginID}
-		apps.webhook = webhookKeys
 		// A refused write does not stop the sidecar: it shares the pod with Zitadel, and the loop
 		// below still holds the values and tries again.
 		writeErr := apps.flush()
@@ -406,16 +382,12 @@ func main() {
 		// nothing stored yet there is nothing to hand off, and the loop does it after its write.
 		if writeErr == nil {
 			handoffErr := newTokenRotator(kc, internalAddr, domain).finishCredentialHandoff(client, time.Now().Add(30*time.Minute))
-			if err := restartResult(webhookKeys.Recovered, handoffErr); err != nil {
-				fmt.Printf("❌ %v\n", err)
-				os.Exit(1)
-			}
 			if handoffErr != nil {
 				fmt.Printf("⚠️  Credential handoff: %v\n", handoffErr)
 			}
 		}
 	} else {
-		if err := output.WriteComposeEnv(envPath, projectRoot, apiClientID, apiClientSecret, loginServiceToken, loginUserID, webhookKeys.IDPSync, webhookKeys.ComplementToken, bff); err != nil {
+		if err := output.WriteComposeEnv(envPath, projectRoot, apiClientID, apiClientSecret, loginServiceToken, loginUserID, "", "", bff); err != nil {
 			fmt.Printf("❌ Failed to write config files: %v\n", err)
 			os.Exit(1)
 		}

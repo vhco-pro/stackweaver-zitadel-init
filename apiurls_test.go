@@ -55,41 +55,29 @@ func resolvesOnly(hosts ...string) func(string) error {
 	}
 }
 
-var composeURLs = apiURLs{
-	backChannelLogout: "http://api:8022/auth/oidc/end-session",
-	actionsBase:       "http://api:8022",
-}
+var composeURLs = apiURLs{backChannelLogout: "http://api:8022/auth/oidc/end-session"}
 
-// A fresh Compose install: api does not resolve, so the first run names neither URL and creates
-// the targets at a pending address on Zitadel itself; the api-urls run adds the real ones.
-func TestFirstRun_DefersTheAPIURLsWhileTheAPIHostDoesNotResolve(t *testing.T) {
-	bff, actions := composeURLs.firstRun(false, "zitadel:8080", resolvesOnly("zitadel"))
-	if bff != "" {
+// A fresh Compose install: api does not resolve, so the first run leaves the back-channel logout
+// URI for the api-urls run.
+func TestFirstRun_DefersTheAPIURLWhileTheAPIHostDoesNotResolve(t *testing.T) {
+	if bff := composeURLs.firstRun(false, resolvesOnly("zitadel")); bff != "" {
 		t.Errorf("back-channel URI %q on a first run whose api host does not resolve", bff)
 	}
-	if actions.PendingBase == "" || strings.Contains(actions.PendingBase, "api:8022") {
-		t.Errorf("pending base %q; want an address on Zitadel itself", actions.PendingBase)
-	}
-	if actions.BaseURL != composeURLs.actionsBase || actions.RequireExisting {
-		t.Errorf("actions options %+v", actions)
-	}
 }
 
-// A rerun on a stack whose api is up (the long-lived dev stack) registers the URLs directly, as it
-// always has, so the api-urls run that follows only confirms them.
-func TestFirstRun_RegistersTheAPIURLsWhenTheAPIHostResolves(t *testing.T) {
-	bff, actions := composeURLs.firstRun(false, "zitadel:8080", resolvesOnly("zitadel", "api"))
-	if bff != composeURLs.backChannelLogout || actions.PendingBase != "" {
-		t.Errorf("got %q, %+v; want the URLs registered directly", bff, actions)
+// A rerun on a stack whose api is up (the long-lived dev stack) registers the URL directly, as it
+// always has, so the api-urls run that follows only confirms it.
+func TestFirstRun_RegistersTheAPIURLWhenTheAPIHostResolves(t *testing.T) {
+	if bff := composeURLs.firstRun(false, resolvesOnly("zitadel", "api")); bff != composeURLs.backChannelLogout {
+		t.Errorf("got %q; want the URL registered directly", bff)
 	}
 }
 
 // Kubernetes is unchanged: a Service name resolves before its pods are ready, and the Helm chart
 // has no api-urls run to defer to.
 func TestFirstRun_KubernetesNeverDefers(t *testing.T) {
-	bff, actions := composeURLs.firstRun(true, "zitadel:8080", resolvesOnly())
-	if bff != composeURLs.backChannelLogout || actions.PendingBase != "" {
-		t.Errorf("got %q, %+v; want the URLs registered directly", bff, actions)
+	if bff := composeURLs.firstRun(true, resolvesOnly()); bff != composeURLs.backChannelLogout {
+		t.Errorf("got %q; want the URL registered directly", bff)
 	}
 }
 

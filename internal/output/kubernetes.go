@@ -167,17 +167,6 @@ func webhookSecretKeys() (idpSync, complementToken string) {
 		config.EnvOrDefault("K8S_KEY_WEBHOOK_COMPLEMENT_TOKEN_KEY", "webhook-complement-token-key")
 }
 
-// MissingKubernetesWebhookKeys reports which webhook signing keys the Zitadel Secret does not hold.
-// A Secret that cannot be read is an error, never a missing key: a key may be renewed on this answer.
-func MissingKubernetesWebhookKeys(kc *k8s.Client) (idpSync, complementToken bool, err error) {
-	stored, err := storedZitadelSecret(kc)
-	if err != nil {
-		return false, false, err
-	}
-	idpSyncKey, complementTokenKey := webhookSecretKeys()
-	return stored[idpSyncKey] == "", stored[complementTokenKey] == "", nil
-}
-
 func storedZitadelSecret(kc *k8s.Client) (map[string]string, error) {
 	secretName := os.Getenv("K8S_SECRET_NAME")
 	namespace := k8s.SecretNamespace()

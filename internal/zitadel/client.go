@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/zitadel/zitadel-go/v3/pkg/client"
-	actionV2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/action/v2"
 	"github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/admin"
 	applicationV2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/application/v2"
 	featureV2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/feature/v2"
@@ -39,7 +38,6 @@ type Client struct {
 	internalPermission internalpermission.InternalPermissionServiceClient
 	mgmtService        management.ManagementServiceClient
 	adminService       admin.AdminServiceClient
-	actionService      actionV2.ActionServiceClient
 	featureService     featureV2.FeatureServiceClient
 	internalAddr       string // host:port for HTTP calls (e.g. "localhost:8080")
 	domain             string // ExternalDomain for Host header (e.g. "sw-auth.example.com")
@@ -91,7 +89,6 @@ func NewClient(accessToken, dialAddr, domain string) (*Client, error) {
 		internalPermission: api.InternalPermissionServiceV2(),
 		mgmtService:        api.ManagementService(),
 		adminService:       api.AdminService(),
-		actionService:      api.ActionServiceV2(),
 		featureService:     api.FeatureServiceV2(),
 		internalAddr:       dialAddr,
 		domain:             domain,

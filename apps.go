@@ -48,8 +48,7 @@ type appReconciler struct {
 	bff              output.BFFClient
 
 	// What startup issued besides the app credentials, kept for the same retry.
-	login   output.LoginToken
-	webhook zitadel.WebhookKeys
+	login output.LoginToken
 }
 
 func readAppCredentials(store rotation.Store) (map[string]string, error) {
@@ -123,14 +122,14 @@ func (a *appReconciler) bffCredentials() zitadel.BFFCredentials {
 // flush stores what Zitadel issued. After a failed write the values stay in memory, so the next
 // call tries again.
 func (a *appReconciler) flush() error {
-	if a.apiID == "" && a.bff.ClientID == "" && a.login.Token == "" && a.webhook.IDPSync == "" && a.webhook.ComplementToken == "" {
+	if a.apiID == "" && a.bff.ClientID == "" && a.login.Token == "" {
 		return nil
 	}
-	if err := output.WriteKubernetesSecret(a.writeSecret, a.apiID, a.apiSecret, a.login, a.webhook.IDPSync, a.webhook.ComplementToken, a.bff, a.observedApps); err != nil {
+	if err := output.WriteKubernetesSecret(a.writeSecret, a.apiID, a.apiSecret, a.login, "", "", a.bff, a.observedApps); err != nil {
 		return err
 	}
 	a.apiID, a.apiSecret, a.bff = "", "", output.BFFClient{}
-	a.login, a.webhook = output.LoginToken{}, zitadel.WebhookKeys{}
+	a.login = output.LoginToken{}
 	a.observedApps = nil
 	return nil
 }
