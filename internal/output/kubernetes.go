@@ -4,74 +4,95 @@ package output
 
 import (
 	"fmt"
+	"maps"
 	"os"
-	"strings"
+	"time"
 
 	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/config"
 	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/k8s"
 )
 
-// preserveExisting returns newValue if non-empty, otherwise falls back to the
-// existing value from the K8s Secret. This prevents overwriting valid credentials
-// with empty strings: Zitadel returns a client secret only when it makes one, and a
-// webhook signing key is asked for only when none is stored.
-func preserveExisting(newValue string, existing map[string]string, key string) string {
-	if newValue != "" {
-		return newValue
-	}
-	if v, ok := existing[key]; ok && v != "" {
-		fmt.Printf("  ℹ️  Preserving existing %q from K8s Secret (not returned by Zitadel on re-run)\n", key)
-		return v
-	}
-	return newValue
-}
-
-// WriteKubernetesSecret reads K8S_* env vars and patches the Zitadel
-// Secret with the generated credentials. When Zitadel returns an empty value
-// for a key (e.g. client-secret on an existing app), the existing value in the
-// K8s Secret is preserved, mirroring the Docker Compose path which reads the
-// existing .env before writing (see WriteComposeEnv).
-func WriteKubernetesSecret(kc *k8s.Client, apiClientID, apiClientSecret, loginServiceToken, idpSyncKey, complementTokenKey string, bff BFFClient) error {
-	secretName := os.Getenv("K8S_SECRET_NAME")
-	namespace := os.Getenv("K8S_NAMESPACE")
-	if namespace == "" {
-		// Fallback: read from the service account namespace file.
-		if b, err := os.ReadFile(k8s.NamespacePath); err == nil {
-			namespace = strings.TrimSpace(string(b))
-		}
-	}
+// WriteKubernetesSecret stores the credentials returned by this provisioning run.
+// Each change gets a revision that the API uses to reload its credentials.
+func WriteKubernetesSecret(kc *k8s.Client, apiClientID, apiClientSecret string, login LoginToken, idpSyncKey, complementTokenKey string, bff BFFClient) error {
+	secretName, namespace := os.Getenv("K8S_SECRET_NAME"), k8s.SecretNamespace()
 	if secretName == "" || namespace == "" {
 		return fmt.Errorf("K8S_SECRET_NAME and K8S_NAMESPACE must be set")
 	}
 
 	keyClientID := config.EnvOrDefault("K8S_KEY_CLIENT_ID", "client-id")
 	keyClientSecret := config.EnvOrDefault("K8S_KEY_CLIENT_SECRET", "client-secret")
-	keyLoginToken := config.EnvOrDefault("K8S_KEY_LOGIN_SERVICE_USER_TOKEN", "login-service-user-token")
 	keyIdpSyncKey, keyComplementTokenKey := webhookSecretKeys()
 	keyBFFClientID := config.EnvOrDefault("K8S_KEY_BFF_CLIENT_ID", "bff-client-id")
 	keyBFFClientSecret := bffSecretKey()
 
-	// Read existing secret values so we can preserve those this run has no value for.
-	existing, err := kc.ReadAllSecretKeys(secretName, namespace)
-	if err != nil {
-		return fmt.Errorf("read existing zitadel secret %q: %w", secretName, err)
-	}
-
-	data := map[string]string{
+	produced := credentialPatch(map[string]string{
 		keyClientID:           apiClientID,
-		keyClientSecret:       preserveExisting(apiClientSecret, existing, keyClientSecret),
-		keyLoginToken:         preserveExisting(loginServiceToken, existing, keyLoginToken),
-		keyIdpSyncKey:         preserveExisting(idpSyncKey, existing, keyIdpSyncKey),
-		keyComplementTokenKey: preserveExisting(complementTokenKey, existing, keyComplementTokenKey),
+		keyClientSecret:       apiClientSecret,
+		keyIdpSyncKey:         idpSyncKey,
+		keyComplementTokenKey: complementTokenKey,
 		keyBFFClientID:        bff.ClientID,
-		keyBFFClientSecret:    preserveExisting(bff.ClientSecret, existing, keyBFFClientSecret),
+		keyBFFClientSecret:    bff.ClientSecret,
+	})
+	wrote, err := kc.UpdateSecret(secretName, namespace, func(stored map[string]string) map[string]string {
+		patch := maps.Clone(produced)
+		// A new login user supplies both the token and its ID. A rotation may already have
+		// published them while provisioning was in progress.
+		if login.Token != "" && stored[LoginTokenIDKey()] == login.PreviousID {
+			patch[LoginTokenKey()] = login.Token
+			patch[LoginTokenIDKey()] = login.ID
+		}
+		if !differs(patch, stored) {
+			return nil
+		}
+		patch[RevisionKey()] = time.Now().UTC().Format("20060102T150405.000000000Z")
+		return patch
+	})
+	if err != nil {
+		return fmt.Errorf("patching Zitadel Secret %q: %w", secretName, err)
 	}
-
-	if err := kc.PatchSecret(secretName, namespace, data); err != nil {
-		return fmt.Errorf("patch zitadel secret %q: %w", secretName, err)
+	if wrote {
+		fmt.Printf("✅ Patched Kubernetes secret %q with Zitadel credentials\n", secretName)
 	}
-	fmt.Printf("✅ Patched Kubernetes secret %q with Zitadel credentials\n", secretName)
 	return nil
+}
+
+// credentialPatch includes only values returned by Zitadel.
+func credentialPatch(values map[string]string) map[string]string {
+	out := make(map[string]string, len(values))
+	for key, value := range values {
+		if value != "" {
+			out[key] = value
+		}
+	}
+	return out
+}
+
+func differs(data, existing map[string]string) bool {
+	for key, value := range data {
+		if old, ok := existing[key]; !ok || old != value {
+			return true
+		}
+	}
+	return false
+}
+
+type LoginToken struct{ Token, ID, PreviousID string }
+
+func LoginTokenKey() string {
+	return config.EnvOrDefault("K8S_KEY_LOGIN_SERVICE_USER_TOKEN", "login-service-user-token")
+}
+
+func LoginTokenIDKey() string {
+	return config.EnvOrDefault("K8S_KEY_LOGIN_SERVICE_USER_TOKEN_ID", "login-service-user-token-id")
+}
+
+func AdminPATIDKey() string {
+	return config.EnvOrDefault("K8S_KEY_ADMIN_PAT_ID", "admin-pat-id")
+}
+
+func RevisionKey() string {
+	return config.EnvOrDefault("K8S_KEY_CREDENTIALS_REVISION", "credentials-revision")
 }
 
 // bffSecretKey is the Zitadel Secret key holding the BFF client secret.
@@ -105,12 +126,7 @@ func MissingKubernetesWebhookKeys(kc *k8s.Client) (idpSync, complementToken bool
 
 func storedZitadelSecret(kc *k8s.Client) (map[string]string, error) {
 	secretName := os.Getenv("K8S_SECRET_NAME")
-	namespace := os.Getenv("K8S_NAMESPACE")
-	if namespace == "" {
-		if b, err := os.ReadFile(k8s.NamespacePath); err == nil {
-			namespace = strings.TrimSpace(string(b))
-		}
-	}
+	namespace := k8s.SecretNamespace()
 	if secretName == "" || namespace == "" {
 		return nil, fmt.Errorf("K8S_SECRET_NAME and K8S_NAMESPACE must be set")
 	}

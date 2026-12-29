@@ -3,6 +3,7 @@
 package zitadel
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -11,7 +12,6 @@ import (
 	internalpermission "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/internal_permission/v2"
 	objectV2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/object/v2"
 	userV2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/user/v2"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
@@ -20,8 +20,8 @@ const (
 	loginServiceDescription = "Service user for the Login UI (auto-generated)"
 )
 
-func (c *Client) findUserIDByLoginName(loginName string) (string, error) {
-	resp, err := c.userService.ListUsers(c.ctx, &userV2.ListUsersRequest{
+func (c *Client) findUserIDByLoginName(ctx context.Context, loginName string) (string, error) {
+	resp, err := c.userService.ListUsers(ctx, &userV2.ListUsersRequest{
 		Query: &objectV2.ListQuery{
 			Limit: 1,
 		},
@@ -37,7 +37,7 @@ func (c *Client) findUserIDByLoginName(loginName string) (string, error) {
 		},
 	})
 	if err != nil {
-		return "", fmt.Errorf("failed to search for login service user: %w", err)
+		return "", fmt.Errorf("searching for the login service user: %w", err)
 	}
 	if len(resp.GetResult()) == 0 {
 		return "", nil
@@ -109,21 +109,14 @@ func (c *Client) ensureIAMLoginClientRole(userID string) error {
 	return c.ensureAdministratorHasRole(userID, "IAM_LOGIN_CLIENT")
 }
 
-func (c *Client) createLoginServicePAT(userID string) (string, error) {
-	expiration := timestamppb.New(time.Now().Add(5 * 365 * 24 * time.Hour))
-	resp, err := c.userService.AddPersonalAccessToken(c.ctx, &userV2.AddPersonalAccessTokenRequest{
-		UserId:         userID,
-		ExpirationDate: expiration,
-	})
+// createLoginServicePAT creates the login service user's PAT, living lifetime, and returns its
+// ID and the token.
+func (c *Client) createLoginServicePAT(userID string, lifetime time.Duration) (string, string, error) {
+	id, token, err := c.Add(c.ctx, userID, time.Now().Add(lifetime))
 	if err != nil {
-		return "", fmt.Errorf("failed to create login service PAT: %w", err)
+		return "", "", fmt.Errorf("creating the login service PAT: %w", err)
 	}
-
-	token := resp.GetToken()
-	if token == "" {
-		return "", fmt.Errorf("login service PAT is empty")
-	}
-	return token, nil
+	return id, token, nil
 }
 
 func stringPtr(val string) *string {
@@ -151,21 +144,24 @@ func (c *Client) createLoginServiceUser(orgID string) (string, error) {
 
 // EnsureLoginServiceUser finds or creates the login service user, grants the
 // IAM_LOGIN_CLIENT role, and creates a PAT for newly created users.
-func (c *Client) EnsureLoginServiceUser() (string, string, error) {
-	userID, err := c.findUserIDByLoginName(loginServiceUserName)
+//
+// The PAT for a new user is valid for tokenLifetime. EnsureLoginServiceUser returns the user ID
+// and, for a new user, the PAT and its ID.
+func (c *Client) EnsureLoginServiceUser(tokenLifetime time.Duration) (string, string, string, error) {
+	userID, err := c.findUserIDByLoginName(c.ctx, loginServiceUserName)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 
 	isNewUser := false
 	if userID == "" {
 		orgID := c.orgID
 		if orgID == "" {
-			return "", "", fmt.Errorf("organization ID is not set before creating login service user")
+			return "", "", "", fmt.Errorf("organization ID is not set before creating login service user")
 		}
 		userID, err = c.createLoginServiceUser(orgID)
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		isNewUser = true
 		fmt.Printf("✅ Created login service user: %s\n", userID)
@@ -174,21 +170,21 @@ func (c *Client) EnsureLoginServiceUser() (string, string, error) {
 	}
 
 	if err := c.ensureIAMLoginClientRole(userID); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 
 	// Only create a new PAT for newly created users. For existing users, return
 	// empty string, the caller (writeKubernetesSecretFromEnv / writeConfigFiles)
 	// will preserve the existing token from the K8s Secret or .env file.
 	if isNewUser {
-		token, err := c.createLoginServicePAT(userID)
+		tokenID, token, err := c.createLoginServicePAT(userID, tokenLifetime)
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
-		return userID, token, nil
+		return userID, token, tokenID, nil
 	}
 
-	return userID, "", nil
+	return userID, "", "", nil
 }
 
 // EnsureLoginV2BaseURI sets the Login V2 BaseURI on the Zitadel instance via the Feature API.

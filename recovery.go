@@ -8,7 +8,7 @@ import "fmt"
 // signing key was recovered it fails the run: the API may be running without that key or with an
 // older one. The key is stored by then, so the container that Kubernetes starts next only has the
 // restart left to do. In every other run the API works on with what it has, and the warning that
-// RestartConsumers printed is enough.
+// credential rollout printed is enough.
 func restartResult(recovered bool, err error) error {
 	if !recovered || err == nil {
 		return nil

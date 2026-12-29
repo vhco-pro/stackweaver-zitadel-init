@@ -45,6 +45,9 @@ type Client struct {
 	http    *http.Client
 	token   string
 	apiBase string
+	// tokenFile, when set, is reread on every request: Kubernetes rotates the projected
+	// ServiceAccount token, and the idle sidecar outlives any one token.
+	tokenFile string
 
 	// retryBudget / retryBase override the package defaults; zero means default.
 	// Only tests set these (to keep the retry suite fast).
@@ -73,9 +76,23 @@ func NewClient() (*Client, error) {
 			Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}},
 			Timeout:   15 * time.Second,
 		},
-		token:   strings.TrimSpace(string(token)),
-		apiBase: fmt.Sprintf("https://%s:%s", host, port),
+		token:     strings.TrimSpace(string(token)),
+		tokenFile: TokenPath,
+		apiBase:   fmt.Sprintf("https://%s:%s", host, port),
 	}, nil
+}
+
+// bearer returns the current ServiceAccount token: the file's when it can be read, else the one
+// read at start.
+func (k *Client) bearer() string {
+	if k.tokenFile != "" {
+		if b, err := os.ReadFile(k.tokenFile); err == nil {
+			if t := strings.TrimSpace(string(b)); t != "" {
+				return t
+			}
+		}
+	}
+	return k.token
 }
 
 // apiResult is a fully-read HTTP response from the Kubernetes API server.
@@ -126,7 +143,7 @@ func (k *Client) do(method, url, contentType string, body []byte) (*apiResult, e
 		if err != nil {
 			return nil, fmt.Errorf("build %s request: %w", method, err)
 		}
-		req.Header.Set("Authorization", "Bearer "+k.token)
+		req.Header.Set("Authorization", "Bearer "+k.bearer())
 		req.Header.Set("Accept", "application/json")
 		if contentType != "" {
 			req.Header.Set("Content-Type", contentType)

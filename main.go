@@ -8,15 +8,22 @@ import (
 	"net/http"
 	"os"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/config"
 	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/export"
 	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/k8s"
 	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/output"
+	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/rotation"
 	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/zitadel"
 )
+
+const rejectedAdminPATMessage = "❌ Zitadel rejected the stored admin PAT and no bootstrap PAT file appeared.\n" +
+	"   " + adminPATRecoveryAction
+
+const missingAdminPATMessage = "❌ No admin PAT found in the Zitadel Secret or bootstrap PAT file.\n" +
+	"   On a first install, check the Zitadel logs for bootstrap errors.\n" +
+	"   For an existing instance, recover the admin PAT. " + adminPATRecoveryAction
 
 func main() {
 	// The Compose step that hands out the secret files (export_cmd.go). It must stay root, so it
@@ -27,6 +34,10 @@ func main() {
 	// The Helm reconcile Job (#829 D9) applies only the identity-mail settings and exits.
 	if reconcileOnly(os.Getenv) {
 		runReconcileOnly()
+		return
+	}
+	if denyListOnly(os.Getenv) {
+		runDenyList()
 		return
 	}
 	// The Compose one-shot that registers the URLs naming the API once it is healthy (apiurls.go).
@@ -84,6 +95,7 @@ func main() {
 	var accessToken string
 	var kc *k8s.Client   // lazily created, reused later for secret writes
 	var patFromFile bool // track source so we know whether to store it
+	var stalePAT string  // Stored PAT replaced by the one from FirstInstance.
 
 	if patFromEnv := os.Getenv("ZITADEL_PAT"); patFromEnv != "" {
 		accessToken = patFromEnv
@@ -105,14 +117,13 @@ func main() {
 			os.Exit(1)
 		}
 		secretName := os.Getenv("K8S_SECRET_NAME")
-		namespace := os.Getenv("K8S_NAMESPACE")
-		if namespace == "" {
-			if b, readErr := os.ReadFile(k8s.NamespacePath); readErr == nil {
-				namespace = strings.TrimSpace(string(b))
-			}
-		}
+		namespace := k8s.SecretNamespace()
 		adminPATKey := config.EnvOrDefault("K8S_KEY_ADMIN_PAT", "admin-pat")
-		storedPAT, _ := kc.ReadSecretKey(secretName, namespace, adminPATKey)
+		storedPAT, err := kc.ReadSecretKey(secretName, namespace, adminPATKey)
+		if err != nil {
+			fmt.Printf("❌ Reading the stored admin PAT: %v\n", err)
+			os.Exit(1)
+		}
 
 		if storedPAT != "" {
 			fmt.Println("ℹ️  Validating stored admin PAT...")
@@ -120,20 +131,17 @@ func main() {
 				accessToken = storedPAT
 				fmt.Println("✅ Using admin PAT from K8s Secret")
 			} else {
-				// Stored PAT is stale, the Zitadel DB was wiped (e.g. PVC deleted)
-				// but the secret was kept. Fall through to the PAT file written by
-				// Zitadel's FirstInstance bootstrap on the fresh DB.
-				fmt.Println("ℹ️  Stored PAT is stale, waiting for PAT file (fresh DB)...")
+				stalePAT = storedPAT
+				// A fresh database may have written a replacement PAT during FirstInstance.
+				fmt.Println("ℹ️  Zitadel rejected the stored admin PAT. Waiting for the bootstrap PAT file...")
 				pat, err := zitadel.WaitForPATWithTimeout(patPath, 5*time.Minute)
 				if err != nil {
-					fmt.Println("❌ Stored PAT was stale and no PAT file appeared.")
-					fmt.Println("   The Zitadel DB was likely wiped but the secret was not deleted.")
-					fmt.Println("   To recover: delete the Zitadel secret, then reinstall.")
+					fmt.Println(rejectedAdminPATMessage)
 					os.Exit(1)
 				}
 				accessToken = pat
 				patFromFile = true
-				fmt.Println("✅ Using PAT from file (fresh DB after wipe)")
+				fmt.Println("✅ Using the bootstrap PAT from file")
 			}
 		} else {
 			// No PAT in secret, this is either a first install (PAT file will
@@ -142,10 +150,7 @@ func main() {
 			fmt.Println("ℹ️  No admin PAT in K8s Secret, waiting for PAT file (first boot)...")
 			pat, err := zitadel.WaitForPATWithTimeout(patPath, 5*time.Minute)
 			if err != nil {
-				fmt.Println("❌ No admin PAT found, neither in K8s Secret nor PAT file")
-				fmt.Println("   This usually means the first install did not complete successfully.")
-				fmt.Println("   To recover: delete both the Zitadel PostgreSQL PVC and the Zitadel")
-				fmt.Println("   secret, then reinstall to allow a clean first-time initialization.")
+				fmt.Println(missingAdminPATMessage)
 				os.Exit(1)
 			}
 			accessToken = pat
@@ -236,6 +241,7 @@ func main() {
 		apiClientID, apiClientSecret   string
 		bff                            output.BFFClient
 		loginUserID, loginServiceToken string
+		loginTokenID, previousLoginID  string
 		webhookKeys                    zitadel.WebhookKeys
 	)
 	ensureKubernetesClient := func() error {
@@ -285,8 +291,19 @@ func main() {
 		}},
 		// The login service user and its PAT for the Login v2 UI.
 		{"login service user", func() ([][2]string, error) {
+			lifetime := 5 * 365 * 24 * time.Hour
 			var err error
-			loginUserID, loginServiceToken, err = client.EnsureLoginServiceUser()
+			if k8s.IsRunning() {
+				lifetime = rotation.Lifetime
+				if err := ensureKubernetesClient(); err != nil {
+					return nil, err
+				}
+				previousLoginID, err = kc.ReadSecretKey(os.Getenv("K8S_SECRET_NAME"), k8s.SecretNamespace(), output.LoginTokenIDKey())
+				if err != nil {
+					return nil, fmt.Errorf("reading the stored login service PAT ID: %w", err)
+				}
+			}
+			loginUserID, loginServiceToken, loginTokenID, err = client.EnsureLoginServiceUser(lifetime)
 			if err == nil {
 				fmt.Printf("✅ Login service user ready: %s\n", loginUserID)
 			}
@@ -374,52 +391,30 @@ func main() {
 
 	// Write credentials, K8s: patch the Secret directly; Docker Compose: write .env.
 	if k8s.IsRunning() {
-		if kc == nil {
-			var k8sErr error
-			kc, k8sErr = k8s.NewClient()
-			if k8sErr != nil {
-				fmt.Printf("❌ Failed to create Kubernetes client: %v\n", k8sErr)
+		if err := ensureKubernetesClient(); err != nil {
+			fmt.Printf("❌ %v\n", err)
+			os.Exit(1)
+		}
+		login := output.LoginToken{Token: loginServiceToken, ID: loginTokenID, PreviousID: previousLoginID}
+		if err := output.WriteKubernetesSecret(kc, apiClientID, apiClientSecret, login, webhookKeys.IDPSync, webhookKeys.ComplementToken, bff); err != nil {
+			fmt.Printf("❌ %v\n", err)
+			os.Exit(1)
+		}
+		if patFromFile {
+			if err := newTokenRotator(kc, internalAddr, domain).storeFirstBootPAT(client, accessToken, stalePAT); err != nil {
+				fmt.Printf("❌ %v\n", err)
 				os.Exit(1)
 			}
 		}
-		if err := output.WriteKubernetesSecret(kc, apiClientID, apiClientSecret, loginServiceToken, webhookKeys.IDPSync, webhookKeys.ComplementToken, bff); err != nil {
-			fmt.Printf("❌ Failed to patch Kubernetes secret: %v\n", err)
-			os.Exit(1)
-		}
-		// Persist the admin PAT so future pod restarts can skip the file wait.
-		// This is only needed when we read the PAT from the emptyDir file (first boot).
-		if patFromFile {
-			adminPATKey := config.EnvOrDefault("K8S_KEY_ADMIN_PAT", "admin-pat")
-			secretName := os.Getenv("K8S_SECRET_NAME")
-			namespace := os.Getenv("K8S_NAMESPACE")
-			if namespace == "" {
-				if b, readErr := os.ReadFile(k8s.NamespacePath); readErr == nil {
-					namespace = strings.TrimSpace(string(b))
-				}
-			}
-			if err := kc.PatchSecret(secretName, namespace, map[string]string{adminPATKey: accessToken}); err != nil {
-				fmt.Printf("⚠️  Warning: could not store admin PAT in K8s Secret: %v\n", err)
-			} else {
-				fmt.Println("✅ Stored admin PAT in K8s Secret for future pod restarts")
-			}
-		}
 
-		// Wait for the OIDC projection to be ready before restarting consumers.
-		// Consumers must not restart until Zitadel can resolve the BFF client ID
-		// (the one browser sign-in uses) on the /oauth/v2/authorize endpoint, otherwise the frontend gets
-		// Errors.App.NotFound until the projection catches up (up to 20+ min on
-		// a cold or resource-constrained cluster).
-		// This runs after ALL setup so time spent on app/user creation counts
-		// toward the projection warming up. 30 minutes covers the worst observed
-		// lag (~23 min). On re-runs with an existing DB projections are already
-		// populated and this returns within a few seconds.
-		client.WaitForOIDCProjection(bff.ClientID, 30*time.Minute)
-
-		fmt.Println()
-		fmt.Println("--- Restarting Zitadel consumers ---")
-		if err := restartResult(webhookKeys.Recovered, k8s.RestartConsumers(kc)); err != nil {
+		// Allow the OIDC projection to catch up on a fresh instance before rolling the API.
+		handoffErr := finishCredentialHandoff(kc, client, time.Now().Add(30*time.Minute))
+		if err := restartResult(webhookKeys.Recovered, handoffErr); err != nil {
 			fmt.Printf("❌ %v\n", err)
 			os.Exit(1)
+		}
+		if handoffErr != nil {
+			fmt.Printf("⚠️  Credential handoff: %v\n", handoffErr)
 		}
 	} else {
 		if err := output.WriteComposeEnv(envPath, projectRoot, apiClientID, apiClientSecret, loginServiceToken, loginUserID, webhookKeys.IDPSync, webhookKeys.ComplementToken, bff); err != nil {
@@ -438,8 +433,7 @@ func main() {
 	fmt.Println()
 
 	// In Kubernetes the sidecar must not exit (Deployment restartPolicy: Always
-	// would cause a restart loop). Serve a health endpoint and block forever;
-	// if the pod restarts due to an upgrade, the sidecar re-provisions idempotently.
+	// would cause a restart loop). Serve a health endpoint while renewing Zitadel tokens.
 	if k8s.IsRunning() {
 		healthPort := os.Getenv("HEALTH_PORT")
 		if healthPort == "" {
@@ -456,8 +450,8 @@ func main() {
 				fmt.Printf("⚠️  Health server error: %v\n", err)
 			}
 		}()
-		fmt.Println("Provisioning complete, entering idle state (sidecar mode).")
-		select {}
+		fmt.Println("Provisioning complete. The sidecar will check token expiry periodically.")
+		newTokenRotator(kc, internalAddr, domain).rotateForever(context.Background(), client, accessToken)
 	}
 
 	fmt.Println(output.ComposeClosingMessage())
