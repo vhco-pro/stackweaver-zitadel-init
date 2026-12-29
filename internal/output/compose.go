@@ -79,17 +79,6 @@ const (
 	composeComplementTokenKey = "ZITADEL_WEBHOOK_COMPLEMENT_TOKEN_KEY" //nolint:gosec // G101: a variable name, not a credential
 )
 
-// MissingComposeWebhookKeys reports which webhook signing keys the env file does not hold. A file
-// that exists and cannot be read is an error, never a missing key: a key may be renewed on this answer.
-func MissingComposeWebhookKeys(envPath string) (idpSync, complementToken bool, err error) {
-	b, err := os.ReadFile(filepath.Clean(envPath))
-	if err != nil && !os.IsNotExist(err) {
-		return false, false, fmt.Errorf("reading %s: %w", envPath, err)
-	}
-	stored := envfile.Generated(b)
-	return stored[composeIDPSyncKey] == "", stored[composeComplementTokenKey] == "", nil
-}
-
 // renameFile is os.Rename, replaceable in tests to fail the last step of a write.
 var renameFile = os.Rename
 

@@ -433,7 +433,8 @@ func TestAppReconcilerKeepsEverythingStartupIssuedUntilItIsStored(t *testing.T) 
 		t.Fatal(err)
 	}
 	apps.login = output.LoginToken{Token: "login", ID: "login-1"}
-	apps.webhook = zitadel.WebhookKeys{IDPSync: "idp", ComplementToken: "complement"}
+	store.data["idp-sync-key"] = "idp"
+	store.data["complement-token-key"] = "complement"
 	if err := apps.flush(); err == nil {
 		t.Fatal("want the refused Secret write reported")
 	}
