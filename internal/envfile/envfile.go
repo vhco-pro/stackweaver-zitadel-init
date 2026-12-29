@@ -1,4 +1,4 @@
-// Copyright (c) 2026 VH & Co BV. Licensed under the Business Source License 1.1. See LICENSE for details.
+// Copyright (c) 2026 VH & Co BV. Licensed under the Apache License, Version 2.0. See LICENSE for details.
 
 // Package envfile reads the env files of a Compose install. Two programs read them by different
 // rules, so it offers both: Generated for the values the API and the launcher take from .env
