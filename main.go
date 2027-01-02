@@ -283,6 +283,7 @@ func main() {
 		// The login service user and its PAT for the Login v2 UI.
 		{"login service user", func() ([][2]string, error) {
 			lifetime := 5 * 365 * 24 * time.Hour
+			recoverMissingToken := false
 			var err error
 			if k8s.IsRunning() {
 				lifetime = rotation.Lifetime
@@ -293,8 +294,14 @@ func main() {
 				if err != nil {
 					return nil, fmt.Errorf("reading the stored login service PAT ID: %w", err)
 				}
+			} else {
+				haveToken, err := output.HasStoredComposeLoginToken(envPath)
+				if err != nil {
+					return nil, err
+				}
+				recoverMissingToken = !haveToken
 			}
-			loginUserID, loginServiceToken, loginTokenID, err = client.EnsureLoginServiceUser(lifetime)
+			loginUserID, loginServiceToken, loginTokenID, err = client.EnsureLoginServiceUser(lifetime, recoverMissingToken)
 			if err == nil {
 				fmt.Printf("✅ Login service user ready: %s\n", loginUserID)
 			}

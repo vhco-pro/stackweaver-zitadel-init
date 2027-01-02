@@ -143,11 +143,9 @@ func (c *Client) createLoginServiceUser(orgID string) (string, error) {
 }
 
 // EnsureLoginServiceUser finds or creates the login service user, grants the
-// IAM_LOGIN_CLIENT role, and creates a PAT for newly created users.
-//
-// The PAT for a new user is valid for tokenLifetime. EnsureLoginServiceUser returns the user ID
-// and, for a new user, the PAT and its ID.
-func (c *Client) EnsureLoginServiceUser(tokenLifetime time.Duration) (string, string, string, error) {
+// IAM_LOGIN_CLIENT role, and returns the user ID. It also issues a PAT and returns
+// it with its ID for a new user or when the caller needs to recover a missing token.
+func (c *Client) EnsureLoginServiceUser(tokenLifetime time.Duration, recoverMissingToken bool) (string, string, string, error) {
 	userID, err := c.findUserIDByLoginName(c.ctx, loginServiceUserName)
 	if err != nil {
 		return "", "", "", err
@@ -173,10 +171,7 @@ func (c *Client) EnsureLoginServiceUser(tokenLifetime time.Duration) (string, st
 		return "", "", "", err
 	}
 
-	// Only create a new PAT for newly created users. For existing users, return
-	// empty string, the caller (writeKubernetesSecretFromEnv / writeConfigFiles)
-	// will preserve the existing token from the K8s Secret or .env file.
-	if isNewUser {
+	if isNewUser || recoverMissingToken {
 		tokenID, token, err := c.createLoginServicePAT(userID, tokenLifetime)
 		if err != nil {
 			return "", "", "", err

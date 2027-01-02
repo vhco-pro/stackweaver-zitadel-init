@@ -11,6 +11,7 @@ import (
 
 	"github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/admin"
 	idppb "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/idp"
+	"github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/object"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -35,37 +36,14 @@ func isNotExisting(err error) bool {
 	return strings.Contains(es, "notexisting") || strings.Contains(es, "doesn't exist") || strings.Contains(es, "does not exist")
 }
 
-// findInstanceProvidersByName searches the DEFAULT LOGIN POLICY's IdP
-// attachments for ALL providers matching `name` (case-sensitive exact
-// match). Returns the list of provider IDs in projection order (oldest
-// first), empty if none.
-//
-// Why query the login-policy attachments instead of `admin.ListIDPs`:
-//   1. `admin.ListIDPs` was observed (2026-05-22) to return only legacy
-//      v1-style IdPs and silently miss IdPs created via
-//      `AddAzureADProvider` / `AddGenericOIDCProvider` (the v2-style
-//      providers we use here). Treating empty as "doesn't exist" caused
-//      every zitadel-init re-run to fall through to Create, accumulating
-//      duplicates of Microsoft + Okta on every run (4 reruns → 4 dupes).
-//   2. The login-policy attachment view is the SAME source of truth the
-//      SPA picker uses (via `/v2/settings/login/idps`), so anything
-//      visible to the user is visible here, and vice versa. That removes
-//      the dual-source-of-truth bug.
-//   3. We only care about IdPs that are actually wired into the login
-//      flow, any orphan IdP not attached to the policy is invisible
-//      and harmless. Looking only at attachments narrows the dedup
-//      target to what actually matters.
-//
-// Returning ALL matches (not just the first) lets the caller sweep
-// duplicates created by prior runs, see the dedup branch in the
-// Configure*Provider functions.
-func (c *Client) findInstanceProvidersByName(name string) ([]string, error) {
+// findInstanceProvidersByName prefers providers attached to the default login
+// policy, returning them in projection order so callers can clean up duplicates.
+// If no attachment exists, ListProviders can find a provider created by a run
+// that stopped before attaching it. ListIDPs only lists legacy provider records.
+func (c *Client) findInstanceProvidersByName(name string, kind idppb.ProviderType) ([]string, error) {
 	resp, err := c.adminService.ListLoginPolicyIDPs(c.ctx, &admin.ListLoginPolicyIDPsRequest{})
 	if err != nil {
-		return nil, fmt.Errorf("failed to list login policy IdPs: %w", err)
-	}
-	if resp == nil {
-		return nil, nil
+		return nil, fmt.Errorf("listing login policy IdPs: %w", err)
 	}
 	var ids []string
 	for _, link := range resp.GetResult() {
@@ -73,7 +51,39 @@ func (c *Client) findInstanceProvidersByName(name string) ([]string, error) {
 			ids = append(ids, link.GetIdpId())
 		}
 	}
-	return ids, nil
+	if len(ids) != 0 {
+		return ids, nil
+	}
+
+	req := &admin.ListProvidersRequest{
+		Query: &object.ListQuery{Limit: 100},
+		Queries: []*admin.ProviderQuery{{Query: &admin.ProviderQuery_IdpNameQuery{
+			IdpNameQuery: &idppb.IDPNameQuery{Name: name, Method: object.TextQueryMethod_TEXT_QUERY_METHOD_EQUALS},
+		}}},
+	}
+	for {
+		providers, err := c.adminService.ListProviders(c.ctx, req)
+		if err != nil {
+			return nil, fmt.Errorf("listing instance providers named %q: %w", name, err)
+		}
+		page := providers.GetResult()
+		for _, provider := range page {
+			if provider.GetName() == name && provider.GetType() == kind &&
+				provider.GetOwner() == idppb.IDPOwnerType_IDP_OWNER_TYPE_SYSTEM {
+				if len(ids) != 0 {
+					return nil, fmt.Errorf("resuming setup of %q: multiple unattached providers match", name)
+				}
+				ids = append(ids, provider.GetId())
+			}
+		}
+		req.Query.Offset += uint64(len(page))
+		if total := providers.GetDetails().GetTotalResult(); req.Query.Offset >= total && (total != 0 || uint64(len(page)) < uint64(req.Query.Limit)) {
+			return ids, nil
+		}
+		if len(page) == 0 {
+			return nil, fmt.Errorf("listing instance providers named %q: Zitadel returned an incomplete list", name)
+		}
+	}
 }
 
 // sweepDuplicateIDPs detaches IDPs in `ids` from the default login
@@ -178,9 +188,9 @@ func (c *Client) ConfigureAzureADProvider(clientID, clientSecret, tenantID strin
 	// If MULTIPLE same-named providers exist (a prior run with the broken
 	// name-filter search created duplicates), keep the first, sweep the
 	// rest, and Update the survivor.
-	existingIDs, err := c.findInstanceProvidersByName(providerName)
+	existingIDs, err := c.findInstanceProvidersByName(providerName, idppb.ProviderType_PROVIDER_TYPE_AZURE_AD)
 	if err != nil {
-		return fmt.Errorf("failed to check for existing Azure AD provider: %w", err)
+		return fmt.Errorf("checking for an existing Azure AD provider: %w", err)
 	}
 	if len(existingIDs) > 1 {
 		fmt.Printf("⚠️  Found %d duplicate Azure AD providers, sweeping %d\n", len(existingIDs), len(existingIDs)-1)
@@ -245,9 +255,9 @@ func (c *Client) ConfigureGenericOIDCProvider(name, issuer, clientID, clientSecr
 	options := externalIdPOptions()
 	scopes := []string{"openid", "profile", "email", "groups"}
 
-	existingIDs, err := c.findInstanceProvidersByName(name)
+	existingIDs, err := c.findInstanceProvidersByName(name, idppb.ProviderType_PROVIDER_TYPE_OIDC)
 	if err != nil {
-		return fmt.Errorf("failed to check for existing OIDC provider: %w", err)
+		return fmt.Errorf("checking for an existing OIDC provider: %w", err)
 	}
 	if len(existingIDs) > 1 {
 		fmt.Printf("⚠️  Found %d duplicate OIDC providers named '%s', sweeping %d\n", len(existingIDs), name, len(existingIDs)-1)
