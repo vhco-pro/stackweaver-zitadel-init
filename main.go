@@ -31,6 +31,10 @@ func main() {
 	if handled, code := exportSecrets(os.Args, os.Getenv, export.Run, os.Stdout, os.Stderr); handled {
 		os.Exit(code)
 	}
+	if !k8s.IsRunning() && os.Getenv("ZITADEL_TLS_MODE") == "enabled" {
+		fmt.Fprintln(os.Stderr, "ZITADEL_TLS_MODE=enabled is unsupported by the Compose initializer. Use ZITADEL_TLS_MODE=external with a reverse proxy that terminates TLS.")
+		os.Exit(1)
+	}
 	// The Helm reconcile Job (#829 D9) applies only the identity-mail settings and exits.
 	if reconcileOnly(os.Getenv) {
 		runReconcileOnly()
