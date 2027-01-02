@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -39,6 +40,10 @@ type legacyZitadel struct {
 	executions []*actionV2.Execution
 	deleted    []string
 	logout     string
+
+	loginUserMissing bool
+	loginCreates     int
+	loginTokenCalls  int
 }
 
 func (f *legacyZitadel) request(ctx context.Context, req any, info *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
@@ -84,7 +89,29 @@ func (f *legacyZitadel) request(ctx context.Context, req any, info *grpc.UnarySe
 		}
 		return &appV2.UpdateApplicationResponse{}, nil
 	case *userV2.ListUsersRequest:
+		if f.loginUserMissing {
+			return &userV2.ListUsersResponse{}, nil
+		}
 		return &userV2.ListUsersResponse{Result: []*userV2.User{{UserId: "login"}}}, nil
+	case *userV2.CreateUserRequest:
+		if !f.loginUserMissing || req.GetUsername() != "login-ui-service" || req.GetMachine() == nil {
+			return nil, status.Error(codes.InvalidArgument, "expected the missing login service user")
+		}
+		f.loginUserMissing = false
+		f.loginCreates++
+		return &userV2.CreateUserResponse{Id: "login"}, nil
+	case *userV2.AddPersonalAccessTokenRequest:
+		if f.loginUserMissing || req.GetUserId() != "login" {
+			return nil, status.Error(codes.InvalidArgument, "expected the existing login service user")
+		}
+		f.loginTokenCalls++
+		if f.loginTokenCalls == 1 {
+			return nil, status.Error(codes.Unavailable, "interrupted before issuing the login PAT")
+		}
+		if f.loginTokenCalls > 2 {
+			return nil, status.Error(codes.InvalidArgument, "login PAT is already stored")
+		}
+		return &userV2.AddPersonalAccessTokenResponse{TokenId: "login-token-id", Token: "login-token"}, nil //nolint:gosec // G101: fixture token
 	case *permissionV2.ListAdministratorsRequest:
 		return &permissionV2.ListAdministratorsResponse{Administrators: []*permissionV2.Administrator{{Roles: []string{"IAM_LOGIN_CLIENT"}}}}, nil
 	case *featureV2.SetInstanceFeaturesRequest:
@@ -101,6 +128,8 @@ func (f *legacyZitadel) request(ctx context.Context, req any, info *grpc.UnarySe
 		return &admin.GetOIDCSettingsResponse{Settings: &settings.OIDCSettings{AccessTokenLifetime: durationpb.New(time.Hour)}}, nil
 	case *admin.ListLoginPolicyIDPsRequest:
 		return &admin.ListLoginPolicyIDPsResponse{}, nil
+	case *admin.ListProvidersRequest:
+		return &admin.ListProvidersResponse{}, nil
 	case *admin.AddGenericOIDCProviderRequest:
 		return &admin.AddGenericOIDCProviderResponse{Id: "oidc"}, nil
 	case *admin.AddIDPToLoginPolicyRequest:
@@ -178,27 +207,13 @@ func TestInitializerPreservesLegacyActions(t *testing.T) {
 						{Condition: &actionV2.Condition{ConditionType: &actionV2.Condition_Response{Response: &actionV2.ResponseExecution{Condition: &actionV2.ResponseExecution_Method{Method: "/zitadel.user.v2.UserService/RetrieveIdentityProviderIntent"}}}}, Targets: []string{"extra", "intent"}},
 					},
 				}
-				listener, err := net.Listen("tcp", "127.0.0.1:0")
-				if err != nil {
-					t.Fatal(err)
-				}
-				server := grpc.NewServer(grpc.UnaryInterceptor(fake.request))
-				t.Cleanup(server.Stop)
-				actionV2.RegisterActionServiceServer(server, &actionV2.UnimplementedActionServiceServer{})
-				admin.RegisterAdminServiceServer(server, &admin.UnimplementedAdminServiceServer{})
-				appV2.RegisterApplicationServiceServer(server, &appV2.UnimplementedApplicationServiceServer{})
-				featureV2.RegisterFeatureServiceServer(server, &featureV2.UnimplementedFeatureServiceServer{})
-				orgV2.RegisterOrganizationServiceServer(server, &orgV2.UnimplementedOrganizationServiceServer{})
-				permissionV2.RegisterInternalPermissionServiceServer(server, &permissionV2.UnimplementedInternalPermissionServiceServer{})
-				projectV2.RegisterProjectServiceServer(server, &projectV2.UnimplementedProjectServiceServer{})
-				userV2.RegisterUserServiceServer(server, &userV2.UnimplementedUserServiceServer{})
-				go func() { _ = server.Serve(listener) }()
+				addr := serveInitializerZitadel(t, fake)
 
 				dir := t.TempDir()
 				envFile := filepath.Join(dir, ".env")
 				env := []string{
 					"STACKWEAVER_TEST_INIT_CHILD=1", "PROJECT_ROOT=" + dir, "ZITADEL_INIT_ENV_FILE=" + envFile,
-					"ZITADEL_PAT=test-pat", "ZITADEL_INTERNAL_ADDR=" + listener.Addr().String(),
+					"ZITADEL_PAT=test-pat", "ZITADEL_INTERNAL_ADDR=" + addr,
 					"ACTIONS_API_BASE_URL=" + apiBase, "ZITADEL_BFF_BACKCHANNEL_LOGOUT_URI=" + logout,
 					"ZITADEL_RETIRED_IDP_SYNC_TARGET_ID=intent", "ZITADEL_RETIRED_COMPLEMENT_TOKEN_TARGET_ID=token",
 					"OIDC_IDP_CLIENT_ID=" + provider, "OIDC_IDP_CLIENT_SECRET=oidc-secret", "OIDC_IDP_ISSUER=https://idp.example.test",
@@ -206,7 +221,7 @@ func TestInitializerPreservesLegacyActions(t *testing.T) {
 				if mode == "api-urls" {
 					env = append(env, "ZITADEL_INIT_MODE=api-urls", "ZITADEL_WEBHOOK_IDP_SYNC_KEY=intent-key", "ZITADEL_WEBHOOK_COMPLEMENT_TOKEN_KEY=token-key")
 				} else {
-					const stored = "ZITADEL_BFF_CLIENT_SECRET=bff-secret\nZITADEL_WEBHOOK_IDP_SYNC_KEY=intent-key\nZITADEL_WEBHOOK_COMPLEMENT_TOKEN_KEY=token-key\n"
+					const stored = "ZITADEL_BFF_CLIENT_SECRET=bff-secret\nZITADEL_LOGIN_SERVICE_USER_TOKEN=login-token\nZITADEL_WEBHOOK_IDP_SYNC_KEY=intent-key\nZITADEL_WEBHOOK_COMPLEMENT_TOKEN_KEY=token-key\n"
 					if err := os.WriteFile(envFile, []byte(stored), 0o600); err != nil {
 						t.Fatal(err)
 					}
@@ -239,5 +254,72 @@ func TestInitializerPreservesLegacyActions(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func serveInitializerZitadel(t *testing.T, fake *legacyZitadel) string {
+	t.Helper()
+	var config net.ListenConfig
+	listener, err := config.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer(grpc.UnaryInterceptor(fake.request))
+	t.Cleanup(server.Stop)
+	actionV2.RegisterActionServiceServer(server, &actionV2.UnimplementedActionServiceServer{})
+	admin.RegisterAdminServiceServer(server, &admin.UnimplementedAdminServiceServer{})
+	appV2.RegisterApplicationServiceServer(server, &appV2.UnimplementedApplicationServiceServer{})
+	featureV2.RegisterFeatureServiceServer(server, &featureV2.UnimplementedFeatureServiceServer{})
+	orgV2.RegisterOrganizationServiceServer(server, &orgV2.UnimplementedOrganizationServiceServer{})
+	permissionV2.RegisterInternalPermissionServiceServer(server, &permissionV2.UnimplementedInternalPermissionServiceServer{})
+	projectV2.RegisterProjectServiceServer(server, &projectV2.UnimplementedProjectServiceServer{})
+	userV2.RegisterUserServiceServer(server, &userV2.UnimplementedUserServiceServer{})
+	go func() { _ = server.Serve(listener) }()
+	return listener.Addr().String()
+}
+
+func TestInitializerRecoversLoginTokenAfterInterruptedSetup(t *testing.T) {
+	if os.Getenv("STACKWEAVER_TEST_INIT_CHILD") == "1" {
+		main()
+		return
+	}
+
+	fake := &legacyZitadel{loginUserMissing: true}
+	addr := serveInitializerZitadel(t, fake)
+	dir := t.TempDir()
+	envFile := filepath.Join(dir, ".env")
+	if err := os.WriteFile(envFile, []byte("ZITADEL_BFF_CLIENT_SECRET=bff-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := func() (string, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestInitializerRecoversLoginTokenAfterInterruptedSetup$") //nolint:gosec // G204: os.Args[0] is this test binary
+		cmd.Env = []string{
+			"STACKWEAVER_TEST_INIT_CHILD=1", "PROJECT_ROOT=" + dir, "ZITADEL_INIT_ENV_FILE=" + envFile,
+			"ZITADEL_PAT=test-pat", "ZITADEL_INTERNAL_ADDR=" + addr,
+		}
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	if out, err := run(); err == nil || !strings.Contains(out, "interrupted before issuing the login PAT") {
+		t.Fatalf("want interruption after user creation, got %v\n%s", err, out)
+	}
+	for _, attempt := range []string{"recovery", "unchanged rerun"} {
+		t.Run(attempt, func(t *testing.T) {
+			if out, err := run(); err != nil {
+				t.Fatalf("initializer: %v\n%s", err, out)
+			}
+			assertEnv(t, envFile, map[string]string{
+				"ZITADEL_LOGIN_SERVICE_USER_ID":    "login",
+				"ZITADEL_LOGIN_SERVICE_USER_TOKEN": "login-token",
+			})
+		})
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.loginCreates != 1 || fake.loginTokenCalls != 2 {
+		t.Errorf("got %d user creations and %d token requests, want one creation and two requests", fake.loginCreates, fake.loginTokenCalls)
 	}
 }

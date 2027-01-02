@@ -73,6 +73,18 @@ func HasStoredComposeBFFSecret(envPath string) bool {
 	return false
 }
 
+// HasStoredComposeLoginToken reads the token using the same rules as UpdateComposeEnv.
+func HasStoredComposeLoginToken(envPath string) (bool, error) {
+	b, err := os.ReadFile(filepath.Clean(envPath))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading the Compose login service token: %w", err)
+	}
+	return envfile.Generated(b)["ZITADEL_LOGIN_SERVICE_USER_TOKEN"] != "", nil
+}
+
 // The deploy/.env keys holding the signing keys of the Zitadel Actions webhooks.
 const (
 	composeIDPSyncKey         = "ZITADEL_WEBHOOK_IDP_SYNC_KEY"
