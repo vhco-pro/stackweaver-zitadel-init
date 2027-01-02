@@ -5,11 +5,38 @@ package main
 import (
 	"bytes"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/michielvha/stackweaver/scripts/zitadel-init/internal/export"
 )
+
+func TestComposeInitRejectsNativeTLS(t *testing.T) {
+	if os.Getenv("TEST_COMPOSE_INIT_NATIVE_TLS") == "1" {
+		main()
+		return
+	}
+	//nolint:gosec // Re-execute this test binary with a fixed test selector.
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestComposeInitRejectsNativeTLS$")
+	cmd.Env = []string{
+		"TEST_COMPOSE_INIT_NATIVE_TLS=1",
+		"ZITADEL_INIT_MODE=api-urls",
+		"ZITADEL_TLS_MODE=enabled",
+		"ZITADEL_PAT_PATH=" + filepath.Join(t.TempDir(), "not-yet-provisioned"),
+	}
+	output, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("exit = %v, want exit 1; output:\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "ZITADEL_TLS_MODE=enabled is unsupported") ||
+		!strings.Contains(string(output), "ZITADEL_TLS_MODE=external") {
+		t.Fatalf("expected the TLS mode error before reading the admin PAT; output:\n%s", output)
+	}
+}
 
 func TestAdminPATStartupRecoveryPreservesTheSecret(t *testing.T) {
 	for _, tc := range []struct {
